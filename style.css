@@ -84,6 +84,8 @@ header {
 }
 
 /* 제목 안의 '3D'를 한글과 높이·줄이 맞도록 */
+.logo-lockup { height: 34px; width: auto; display: block; }
+.legal-header .logo-lockup, .admin-header .logo-lockup { height: 28px; }
 .brand3d { font-family: 'Noto Sans KR', sans-serif; font-weight: 900; font-size: 1.08em; }
 
 .logo-badge {
