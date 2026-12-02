@@ -76,11 +76,15 @@ header {
   display: flex;
   align-items: center;
   gap: 10px;
-  font-family: var(--font-display);
+  font-family: 'Noto Sans KR', sans-serif;
+  font-weight: 900;
   font-size: 26px;
-  letter-spacing: 0.5px;
+  letter-spacing: -0.5px;
   color: var(--steel);
 }
+
+/* 제목 안의 '3D'를 한글과 높이·줄이 맞도록 */
+.brand3d { font-family: 'Noto Sans KR', sans-serif; font-weight: 900; font-size: 1.08em; }
 
 .logo-badge {
   width: 34px;
@@ -649,7 +653,8 @@ footer {
   gap: 10px;
   padding: 18px 0;
   text-decoration: none;
-  font-family: var(--font-display);
+  font-family: 'Noto Sans KR', sans-serif;
+  font-weight: 900;
   font-size: 22px;
   color: var(--steel);
 }
