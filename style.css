@@ -86,7 +86,7 @@ header {
   width: 34px;
   height: 34px;
   border-radius: 8px;
-  background: var(--steel);
+  background: #111111;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -94,6 +94,7 @@ header {
 }
 
 .logo-badge svg { width: 20px; height: 20px; }
+.logo-badge .logo-mark { width: 70%; height: auto; display: block; }
 
 /* ✅ 오른쪽 메뉴 */
 .auth {
