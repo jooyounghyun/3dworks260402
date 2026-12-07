@@ -1627,16 +1627,76 @@ document.addEventListener('DOMContentLoaded', () => {
     await renderMyPageRequestHistory(myPageCurrentUserId);
   }
 
-  // ⚠️ 실제 결제(포트원) 연동 전까지 쓰는 임시 확인 버튼입니다.
-  // 실제 연동되면 이 자리에 진짜 결제창이 뜨고, 결제 성공 웹훅을 받아서 자동으로 상태가 바뀌게 됩니다.
-  async function mockPayment(requestId) {
-    const confirmed = window.confirm('[임시] 아직 실제 결제 연동 전이라 확인 버튼으로 대신합니다.\n결제가 완료된 것으로 처리하고 매칭을 확정할까요?');
-    if (!confirmed) return;
-    const { error } = await supabaseClient.from('work_requests').update({ status: 'matched' }).eq('id', requestId);
-    if (error) { alert('처리 중 문제가 발생했습니다.'); return; }
-    alert('매칭이 확정되었습니다.');
-    await renderMyPageRequestHistory(myPageCurrentUserId);
+  // ===== 포트원(PortOne V2) 결제 =====
+  // 현재는 테스트 채널(KG이니시스 테스트)로 동작합니다. 실결제 전환 시 채널 키만 교체하세요.
+  // ⚠️ 정식 오픈 전에 서버(Edge Function)에서 결제 금액을 다시 확인하는 단계를 추가해야 합니다.
+  function parsePriceNumber(v) {
+    const n = parseInt(String(v == null ? '' : v).replace(/[^0-9]/g, ''), 10);
+    return isFinite(n) ? n : 0;
   }
+
+  async function finalizePaidRequest(requestId) {
+    const { error } = await supabaseClient.from('work_requests').update({ status: 'matched' }).eq('id', requestId);
+    if (error) { alert('결제는 완료되었지만 매칭 확정 처리 중 문제가 발생했습니다. 고객센터로 문의해주세요.'); return false; }
+    alert('결제가 완료되어 매칭이 확정되었습니다.');
+    return true;
+  }
+
+  async function mockPayment(requestId) {
+    if (!window.PortOne || !window.PORTONE_STORE_ID || !window.PORTONE_CHANNEL_KEY) {
+      alert('결제 모듈을 불러오지 못했습니다. 잠시 후 다시 시도해주세요.');
+      return;
+    }
+    const { data: offers, error: offersErr } = await supabaseClient
+      .from('offers').select('price, status').eq('request_id', requestId).eq('status', 'selected');
+    if (offersErr) { alert('결제 정보를 불러오지 못했습니다.'); return; }
+    const selected = offers || [];
+    const totalAmount = selected.reduce((sum, o) => sum + parsePriceNumber(o.price), 0);
+    if (!selected.length || totalAmount <= 0) { alert('결제할 금액이 확인되지 않습니다. 선택한 견적을 확인해주세요.'); return; }
+
+    const paymentId = 'pay-' + String(requestId).replace(/-/g, '').slice(0, 12) + '-' + Date.now();
+    try {
+      sessionStorage.setItem('pendingPayment', JSON.stringify({ requestId, paymentId }));
+    } catch (e) {}
+
+    const response = await PortOne.requestPayment({
+      storeId: window.PORTONE_STORE_ID,
+      channelKey: window.PORTONE_CHANNEL_KEY,
+      paymentId,
+      orderName: '3D해결사 인력 지원 (' + selected.length + '건)',
+      totalAmount,
+      currency: 'CURRENCY_KRW',
+      payMethod: 'CARD',
+      redirectUrl: window.location.origin + window.location.pathname
+    });
+
+    try { sessionStorage.removeItem('pendingPayment'); } catch (e) {}
+    if (!response) return; // 모바일은 결제 후 redirectUrl로 돌아옵니다.
+    if (response.code !== undefined) {
+      alert('결제가 완료되지 않았습니다.\n' + (response.message || ''));
+      return;
+    }
+    if (await finalizePaidRequest(requestId)) {
+      await renderMyPageRequestHistory(myPageCurrentUserId);
+    }
+  }
+
+  // 모바일 결제 후 돌아왔을 때 결과 처리
+  (async function handlePaymentRedirect() {
+    const params = new URLSearchParams(window.location.search);
+    const paymentId = params.get('paymentId');
+    if (!paymentId) return;
+    let pending = null;
+    try { pending = JSON.parse(sessionStorage.getItem('pendingPayment') || 'null'); } catch (e) {}
+    try { sessionStorage.removeItem('pendingPayment'); } catch (e) {}
+    history.replaceState(null, '', window.location.pathname);
+    if (!pending || pending.paymentId !== paymentId) return;
+    if (params.get('code')) {
+      alert('결제가 완료되지 않았습니다.\n' + (params.get('message') || ''));
+      return;
+    }
+    await finalizePaidRequest(pending.requestId);
+  })();
 
   const SUPPORT_STATUS_LABELS = { pending: '답변 대기', answered: '답변 완료' };
 
