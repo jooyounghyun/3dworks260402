@@ -982,8 +982,14 @@ document.addEventListener('DOMContentLoaded', () => {
         payBtn.type = 'button';
         payBtn.innerText = '결제하기';
         payBtn.style.cssText = 'padding:6px 12px; font-size:12px; border-radius:6px; border:none; background:#ff6a3d; color:#fff; font-weight:700; cursor:pointer; flex-shrink:0;';
-        payBtn.onclick = () => mockPayment(r.id);
+        payBtn.onclick = () => startPayment(r.id);
         actions.appendChild(payBtn);
+        const recheckBtn = document.createElement('button');
+        recheckBtn.type = 'button';
+        recheckBtn.innerText = '결제 확인';
+        recheckBtn.style.cssText = 'padding:6px 12px; font-size:12px; border-radius:6px; border:1px solid #ff6a3d; background:#ffffff; color:#ff6a3d; cursor:pointer; flex-shrink:0;';
+        recheckBtn.onclick = () => recheckPayments(r.id);
+        actions.appendChild(recheckBtn);
       } else if (r.status === 'completed') {
         const reviewBtn = document.createElement('button');
         reviewBtn.type = 'button';
@@ -1130,7 +1136,7 @@ document.addEventListener('DOMContentLoaded', () => {
         </div>
         <div class="offer-form-${r.id}" style="display:none; margin-top:12px; padding-top:12px; border-top:1px dashed #ddd6c5;">
           <div class="input-group">
-            <input type="text" id="offerPrice-${r.id}" placeholder="제시 견적가 (예: 850,000원)">
+            <input type="text" inputmode="numeric" id="offerPrice-${r.id}" placeholder="제시 견적가 (원, 숫자만 · 예: 850000)">
           </div>
           <div class="input-group">
             <input type="text" id="offerDate-${r.id}" placeholder="작업 가능일 (예: 이번 주 목요일)">
@@ -1182,16 +1188,23 @@ document.addEventListener('DOMContentLoaded', () => {
     box.querySelectorAll('[data-submit-offer]').forEach(btn => {
       btn.addEventListener('click', async () => {
         const id = btn.dataset.submitOffer;
-        const price = document.getElementById('offerPrice-' + id).value;
+        const priceRaw = document.getElementById('offerPrice-' + id).value.trim();
         const date = document.getElementById('offerDate-' + id).value;
         const note = document.getElementById('offerNote-' + id).value;
-        if (!price) { alert('제시 견적가를 입력해주세요.'); return; }
+        if (!priceRaw) { alert('제시 견적가를 입력해주세요.'); return; }
+        // 결제 금액은 이 정수 값(price_amount)만 사용합니다. "85만원" 같은 글자 해석은 하지 않습니다.
+        if (!/^[0-9][0-9,]*$/.test(priceRaw)) { alert('견적가는 원 단위 숫자로만 입력해주세요. (예: 850000)'); return; }
+        const priceAmount = parseInt(priceRaw.replace(/,/g, ''), 10);
+        if (!Number.isSafeInteger(priceAmount) || priceAmount < 1000 || priceAmount > 100000000) {
+          alert('견적가는 1,000원 이상 1억원 이하로 입력해주세요.'); return;
+        }
+        const price = formatWon(priceAmount);
 
         const originalText = btn.innerText;
         btn.disabled = true;
         btn.innerText = '제출 중...';
         const { error } = await supabaseClient.from('offers').insert({
-          request_id: id, company_id: userId, price, available_date: date, note
+          request_id: id, company_id: userId, price, price_amount: priceAmount, available_date: date, note
         });
         btn.disabled = false;
         btn.innerText = originalText;
@@ -1629,73 +1642,128 @@ document.addEventListener('DOMContentLoaded', () => {
 
   // ===== 포트원(PortOne V2) 결제 =====
   // 현재는 테스트 채널(KG이니시스 테스트)로 동작합니다. 실결제 전환 시 채널 키만 교체하세요.
-  // ⚠️ 정식 오픈 전에 서버(Edge Function)에서 결제 금액을 다시 확인하는 단계를 추가해야 합니다.
-  function parsePriceNumber(v) {
-    const n = parseInt(String(v == null ? '' : v).replace(/[^0-9]/g, ''), 10);
-    return isFinite(n) ? n : 0;
+  // 보안 구조 (REV-001 / Issue #6):
+  //  1) 결제 금액은 서버(DB 함수 create_payment_intent)가 견적의 정수 금액으로 계산해 기록합니다.
+  //  2) 결제 후 브라우저는 paymentId 만 서버(Edge Function payment-complete)에 보내고,
+  //     서버가 PortOne 에 직접 조회해 금액이 맞을 때만 매칭을 확정합니다.
+  //  3) 모바일 복귀 정보가 사라져도 웹훅(portone-webhook)과 "결제 확인" 버튼으로 다시 확정됩니다.
+  function formatWon(n) {
+    return Number(n).toLocaleString('ko-KR') + '원';
   }
 
-  async function finalizePaidRequest(requestId) {
-    const { error } = await supabaseClient.from('work_requests').update({ status: 'matched' }).eq('id', requestId);
-    if (error) { alert('결제는 완료되었지만 매칭 확정 처리 중 문제가 발생했습니다. 고객센터로 문의해주세요.'); return false; }
-    alert('결제가 완료되어 매칭이 확정되었습니다.');
-    return true;
+  const PENDING_PAYMENT_KEY = 'pendingPayment';
+  function rememberPendingPayment(info) {
+    try { localStorage.setItem(PENDING_PAYMENT_KEY, JSON.stringify({ ...info, at: Date.now() })); } catch (e) {}
+  }
+  function forgetPendingPayment(paymentId) {
+    try {
+      const cur = JSON.parse(localStorage.getItem(PENDING_PAYMENT_KEY) || 'null');
+      if (!paymentId || !cur || cur.paymentId === paymentId) localStorage.removeItem(PENDING_PAYMENT_KEY);
+    } catch (e) {}
   }
 
-  async function mockPayment(requestId) {
+  // 서버에 결제 확인 요청. 결과: matched | already_paid | pending | failed | retry | (확인 필요 상태들)
+  async function confirmPaymentOnServer(paymentId) {
+    try {
+      const { data, error } = await supabaseClient.functions.invoke('payment-complete', { body: { paymentId } });
+      if (error) {
+        let detail = null;
+        try { detail = error.context && typeof error.context.json === 'function' ? await error.context.json() : null; } catch (e) {}
+        return detail && detail.result ? detail : { result: 'retry', message: '결제 확인 중 문제가 발생했습니다. 잠시 후 "결제 확인" 버튼을 눌러주세요.' };
+      }
+      return data || { result: 'retry' };
+    } catch (e) {
+      return { result: 'retry', message: '결제 확인 중 문제가 발생했습니다. 잠시 후 "결제 확인" 버튼을 눌러주세요.' };
+    }
+  }
+
+  async function handleConfirmResult(paymentId, res) {
+    const result = res && res.result;
+    if (result === 'matched' || result === 'already_paid') {
+      forgetPendingPayment(paymentId);
+      alert('결제가 완료되어 매칭이 확정되었습니다.');
+      return true;
+    }
+    if (result === 'failed' || result === 'not_found') forgetPendingPayment(paymentId);
+    alert((res && res.message) || '결제가 아직 확인되지 않았습니다. 잠시 후 "결제 확인" 버튼을 눌러주세요.');
+    return false;
+  }
+
+  async function startPayment(requestId) {
     if (!window.PortOne || !window.PORTONE_STORE_ID || !window.PORTONE_CHANNEL_KEY) {
       alert('결제 모듈을 불러오지 못했습니다. 잠시 후 다시 시도해주세요.');
       return;
     }
-    const { data: offers, error: offersErr } = await supabaseClient
-      .from('offers').select('price, status').eq('request_id', requestId).eq('status', 'selected');
-    if (offersErr) { alert('결제 정보를 불러오지 못했습니다.'); return; }
-    const selected = offers || [];
-    const totalAmount = selected.reduce((sum, o) => sum + parsePriceNumber(o.price), 0);
-    if (!selected.length || totalAmount <= 0) { alert('결제할 금액이 확인되지 않습니다. 선택한 견적을 확인해주세요.'); return; }
+    // 1) 서버가 금액을 계산하고 paymentId 를 발급
+    const { data: intentRows, error: intentErr } = await supabaseClient.rpc('create_payment_intent', { p_request_id: requestId });
+    const intent = Array.isArray(intentRows) ? intentRows[0] : intentRows;
+    if (intentErr || !intent || !intent.payment_id) {
+      alert('결제를 시작할 수 없습니다.\n' + ((intentErr && intentErr.message) || ''));
+      return;
+    }
+    if (!window.confirm('결제 금액은 ' + formatWon(intent.amount) + '입니다. 결제를 진행할까요?')) return;
 
-    const paymentId = 'pay-' + String(requestId).replace(/-/g, '').slice(0, 12) + '-' + Date.now();
-    try {
-      sessionStorage.setItem('pendingPayment', JSON.stringify({ requestId, paymentId }));
-    } catch (e) {}
+    // 2) 모바일 리디렉트 대비 기록 (없어져도 서버·웹훅으로 확정되므로 보조 수단)
+    rememberPendingPayment({ requestId, paymentId: intent.payment_id });
 
     const response = await PortOne.requestPayment({
       storeId: window.PORTONE_STORE_ID,
       channelKey: window.PORTONE_CHANNEL_KEY,
-      paymentId,
-      orderName: '3D해결사 인력 지원 (' + selected.length + '건)',
-      totalAmount,
+      paymentId: intent.payment_id,
+      orderName: intent.order_name,
+      totalAmount: intent.amount,
       currency: 'CURRENCY_KRW',
       payMethod: 'CARD',
       redirectUrl: window.location.origin + window.location.pathname
     });
 
-    try { sessionStorage.removeItem('pendingPayment'); } catch (e) {}
-    if (!response) return; // 모바일은 결제 후 redirectUrl로 돌아옵니다.
+    if (!response) return; // 모바일은 결제 후 redirectUrl 로 돌아옵니다.
     if (response.code !== undefined) {
       alert('결제가 완료되지 않았습니다.\n' + (response.message || ''));
       return;
     }
-    if (await finalizePaidRequest(requestId)) {
-      await renderMyPageRequestHistory(myPageCurrentUserId);
+    // 3) 서버 검증 후 확정
+    const res = await confirmPaymentOnServer(intent.payment_id);
+    await handleConfirmResult(intent.payment_id, res);
+    await renderMyPageRequestHistory(myPageCurrentUserId);
+  }
+
+  // "결제 확인" 버튼: 이 의뢰의 확정되지 않은 결제들을 서버에 다시 확인
+  async function recheckPayments(requestId) {
+    const { data: rows, error } = await supabaseClient
+      .from('payments').select('payment_id, status').eq('request_id', requestId)
+      .in('status', ['ready', 'failed']).order('created_at', { ascending: false }).limit(5);
+    if (error) { alert('결제 기록을 불러오지 못했습니다.'); return; }
+    if (!rows || !rows.length) { alert('확인할 결제가 없습니다. "결제하기"로 결제를 진행해주세요.'); return; }
+    for (const row of rows) {
+      const res = await confirmPaymentOnServer(row.payment_id);
+      if (res && (res.result === 'matched' || res.result === 'already_paid')) {
+        await handleConfirmResult(row.payment_id, res);
+        await renderMyPageRequestHistory(myPageCurrentUserId);
+        return;
+      }
     }
+    alert('완료된 결제가 아직 확인되지 않았습니다. 결제를 하셨다면 잠시 후 다시 확인하거나 고객센터로 문의해주세요.');
   }
 
   // 모바일 결제 후 돌아왔을 때 결과 처리
+  // URL 의 paymentId 만으로 서버에 확인합니다(sessionStorage 에 의존하지 않음).
   (async function handlePaymentRedirect() {
     const params = new URLSearchParams(window.location.search);
     const paymentId = params.get('paymentId');
     if (!paymentId) return;
-    let pending = null;
-    try { pending = JSON.parse(sessionStorage.getItem('pendingPayment') || 'null'); } catch (e) {}
-    try { sessionStorage.removeItem('pendingPayment'); } catch (e) {}
     history.replaceState(null, '', window.location.pathname);
-    if (!pending || pending.paymentId !== paymentId) return;
     if (params.get('code')) {
       alert('결제가 완료되지 않았습니다.\n' + (params.get('message') || ''));
       return;
     }
-    await finalizePaidRequest(pending.requestId);
+    const { data: { session } } = await supabaseClient.auth.getSession();
+    if (!session) {
+      alert('로그인 후 마이페이지 > 신청 내역에서 "결제 확인"을 눌러주세요. (결제가 완료됐다면 자동으로 확정됩니다)');
+      return;
+    }
+    const res = await confirmPaymentOnServer(paymentId);
+    await handleConfirmResult(paymentId, res);
   })();
 
   const SUPPORT_STATUS_LABELS = { pending: '답변 대기', answered: '답변 완료' };

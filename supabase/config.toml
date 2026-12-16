@@ -1,0 +1,7 @@
+# Edge Function 설정 (이 파일만으로는 아무것도 배포되지 않음)
+[functions.payment-complete]
+verify_jwt = true
+
+[functions.portone-webhook]
+# PortOne 서버가 호출하므로 Supabase JWT 검증을 끄고, 함수 안에서 웹훅 서명을 검증한다.
+verify_jwt = false

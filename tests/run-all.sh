@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# REV-001 / Issue #6 보안·결제 수정 테스트 전체 실행
+# 운영 Supabase·PortOne 에 접속하지 않는다(로컬 임시 PostgreSQL + 가짜 클라이언트).
+# 필요: PostgreSQL 14+ 실행 파일, Node 22.6+, Playwright(Chromium)
+set -euo pipefail
+cd "$(dirname "$0")/.."
+echo "### 1) DB 마이그레이션 테스트 (권한 차단·관리자 경로·회귀·서버 금액·원자적 확정)"
+bash tests/db/run.sh
+echo
+echo "### 2) Edge Function 로직 테스트 (PortOne 조회·검증·웹훅 서명)"
+node --experimental-strip-types --test tests/functions/portone.test.ts
+echo
+echo "### 3) 화면 회귀 테스트 (가입·마이페이지·결제·견적·관리자)"
+node --test tests/browser/regression.test.mjs
