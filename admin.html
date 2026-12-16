@@ -66,6 +66,7 @@
       <button type="button" class="admin-tab-btn active" data-admin-tab="requests">요청 관리</button>
       <button type="button" class="admin-tab-btn" data-admin-tab="inquiries">문의 관리</button>
       <button type="button" class="admin-tab-btn" data-admin-tab="members">회원 관리</button>
+      <button type="button" class="admin-tab-btn" data-admin-tab="payments">결제·정산</button>
     </div>
 
     <!-- 요청 관리 -->
@@ -76,6 +77,7 @@
         <button type="button" class="filter-btn" data-status="payment_pending">결제 대기</button>
         <button type="button" class="filter-btn" data-status="matched">매칭 완료</button>
         <button type="button" class="filter-btn" data-status="completed">완료</button>
+        <button type="button" class="filter-btn" data-status="disputed">분쟁 중</button>
         <button type="button" class="filter-btn" data-status="cancelled">취소됨</button>
       </div>
       <div id="requestsList"></div>
@@ -95,6 +97,19 @@
       </div>
       <div id="membersList"></div>
     </div>
+
+    <!-- 결제·정산 관리 -->
+    <div id="paymentsTab" style="display:none;">
+      <div class="filter-row" id="paymentFilterRow">
+        <button type="button" class="filter-btn active" data-pay-status="all">전체</button>
+        <button type="button" class="filter-btn" data-pay-status="paid">결제 완료</button>
+        <button type="button" class="filter-btn" data-pay-status="review">확인 필요</button>
+        <button type="button" class="filter-btn" data-pay-status="refund">환불</button>
+        <button type="button" class="filter-btn" data-pay-status="ready">결제 준비</button>
+      </div>
+      <p class="req-meta" style="margin:0 0 10px;">⚠️ 정산 지급(송금) 기능은 별도 승인 전까지 비활성화되어 있습니다. 환불은 PortOne 콘솔에서 취소한 뒤 "PG 상태 재확인"을 누르면 기록됩니다.</p>
+      <div id="paymentsList"></div>
+    </div>
   </div>
 </div>
 
@@ -113,7 +128,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     demolition: '철거', waste: '폐기물 처리', restoration: '원상복구',
     electric: '전기 공사', pipe: '하수구·누수', manpower: '인력 지원'
   };
-  const STATUS_LABELS = { pending: '접수 대기', payment_pending: '결제 대기', matched: '매칭 완료', completed: '완료', cancelled: '취소됨' };
+  const STATUS_LABELS = { pending: '접수 대기', payment_pending: '결제 대기', matched: '매칭 완료', completed: '완료', disputed: '분쟁 중', cancelled: '취소됨' };
   const INQUIRY_STATUS_LABELS = { pending: '답변 대기', answered: '답변 완료' };
 
   const gateArea = document.getElementById('gateArea');
@@ -183,8 +198,10 @@ document.addEventListener('DOMContentLoaded', async () => {
       document.getElementById('requestsTab').style.display = target === 'requests' ? 'block' : 'none';
       document.getElementById('inquiriesTab').style.display = target === 'inquiries' ? 'block' : 'none';
       document.getElementById('membersTab').style.display = target === 'members' ? 'block' : 'none';
+      document.getElementById('paymentsTab').style.display = target === 'payments' ? 'block' : 'none';
       if (target === 'inquiries') loadInquiries();
       if (target === 'members') loadMembers();
+      if (target === 'payments') loadPayments();
     });
   });
 
@@ -522,6 +539,140 @@ document.addEventListener('DOMContentLoaded', async () => {
         alert('저장되었습니다.');
       });
     });
+  }
+
+
+  // --- 결제·정산 관리 ---
+  // 모든 변경은 관리자 전용 RPC(서버에서 관리자 확인 + 감사 로그)로만 합니다.
+  const PAYMENT_STATUS_LABELS = {
+    ready: '결제 준비', paid: '결제 완료', failed: '결제 실패', cancelled: '결제 취소',
+    amount_mismatch: '금액 불일치(확인 필요)', duplicate_paid: '중복 결제(환불 필요)', needs_review: '확인 필요',
+    refund_pending: '환불 요청', refunded: '환불 완료', partially_refunded: '부분 환불(정산 재산정 필요)'
+  };
+  const SETTLEMENT_STATUS_LABELS = { scheduled: '작업 완료 대기', ready: '지급 대기', on_hold: '보류', paid_out: '지급 완료', cancelled: '취소' };
+  const PAY_FILTERS = {
+    all: null, paid: ['paid'], ready: ['ready', 'failed', 'cancelled'],
+    review: ['amount_mismatch', 'duplicate_paid', 'needs_review', 'partially_refunded'],
+    refund: ['refund_pending', 'refunded', 'partially_refunded']
+  };
+  let currentPayFilter = 'all';
+  const won = n => (n == null ? '-' : Number(n).toLocaleString('ko-KR') + '원');
+  const escP = s => String(s == null ? '' : s).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+
+  document.querySelectorAll('#paymentFilterRow .filter-btn').forEach(btn => {
+    btn.addEventListener('click', () => {
+      document.querySelectorAll('#paymentFilterRow .filter-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      currentPayFilter = btn.dataset.payStatus;
+      loadPayments();
+    });
+  });
+
+  async function adminRpc(fn, args, okMsg) {
+    const { error } = await supabaseClient.rpc(fn, args);
+    if (error) { alert('처리 실패: ' + error.message); return false; }
+    if (okMsg) alert(okMsg);
+    await loadPayments();
+    return true;
+  }
+
+  async function loadPayments() {
+    const listEl = document.getElementById('paymentsList');
+    listEl.innerHTML = '<p class="empty-msg">불러오는 중...</p>';
+    let query = supabaseClient.from('payments')
+      .select('id, payment_id, request_id, user_id, amount, status, service_kind, breakdown, paid_amount, refunded_amount, refund_reason, failure_reason, created_at, paid_at')
+      .order('created_at', { ascending: false }).limit(100);
+    if (PAY_FILTERS[currentPayFilter]) query = query.in('status', PAY_FILTERS[currentPayFilter]);
+    const { data: payments, error } = await query;
+    if (error) { listEl.innerHTML = '<p class="empty-msg">불러오기 실패: ' + escP(error.message) + '</p>'; return; }
+    if (!payments || !payments.length) { listEl.innerHTML = '<p class="empty-msg">해당하는 결제가 없습니다.</p>'; return; }
+
+    const requestIds = [...new Set(payments.map(p => p.request_id))];
+    const [{ data: reqs }, { data: setts }] = await Promise.all([
+      supabaseClient.from('work_requests').select('id, request_type, status').in('id', requestIds),
+      supabaseClient.from('settlements').select('id, payment_id, payee_id, gross_amount, payee_fee, payout_amount, status, hold_reason').in('request_id', requestIds)
+    ]);
+    const reqMap = {}; (reqs || []).forEach(r => reqMap[r.id] = r);
+    const payeeIds = [...new Set((setts || []).map(s => s.payee_id))];
+    const { data: payees } = payeeIds.length
+      ? await supabaseClient.from('profiles').select('id, company_name, phone').in('id', payeeIds) : { data: [] };
+    const payeeMap = {}; (payees || []).forEach(p => payeeMap[p.id] = p);
+
+    listEl.innerHTML = '';
+    payments.forEach(p => {
+      const r = reqMap[p.request_id] || {};
+      const b = p.breakdown || {};
+      const card = document.createElement('div');
+      card.className = 'inquiry-card';
+      card.dataset.paymentId = p.payment_id;
+      const summary = b.service_kind === 'manpower'
+        ? `인건비 ${won(b.labor_total)} + 사업자 수수료 ${won(b.business_fee)} (${b.workers}명 × ${b.days}일) · 작업자 수수료 ${won(b.payee_fee_total)}`
+        : b.service_kind === 'team'
+          ? `공사대금 ${won(b.contract_total)} (의뢰자 수수료 없음) · 시공팀 수수료 ${won(b.payee_fee_total)}`
+          : '금액 내역 없음(이전 방식 결제)';
+      const mine = (setts || []).filter(s => s.payment_id === p.id);
+      card.innerHTML = `
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
+          <div style="font-size:15px; font-weight:700;">${won(p.amount)} · ${escP(PAYMENT_STATUS_LABELS[p.status] || p.status)}</div>
+          <div class="req-meta">${new Date(p.created_at).toLocaleString('ko-KR')}</div>
+        </div>
+        <div class="req-meta" style="margin-top:4px;">의뢰 ${escP(r.request_type || '-')} · 의뢰 상태 ${escP(STATUS_LABELS[r.status] || r.status || '-')} · 정책 ${escP(b.policy_version || '-')}</div>
+        <div style="font-size:12.5px; margin-top:6px;">${escP(summary)}</div>
+        ${p.failure_reason ? `<div class="req-meta" style="color:#b42318;">사유: ${escP(p.failure_reason)}</div>` : ''}
+        ${p.refund_reason ? `<div class="req-meta">환불 사유: ${escP(p.refund_reason)}${p.refunded_amount != null ? ' · 환불액 ' + won(p.refunded_amount) : ''}</div>` : ''}
+        <div style="margin-top:8px; font-size:12.5px;">
+          ${mine.length ? mine.map(s => {
+            const who = payeeMap[s.payee_id] || {};
+            return `<div style="padding:6px 0; border-top:1px dashed var(--border);">
+              ${escP(who.company_name || who.phone || '정산 대상')} · 총액 ${won(s.gross_amount)} − 수수료 ${won(s.payee_fee)} = <b>${won(s.payout_amount)}</b>
+              · ${escP(SETTLEMENT_STATUS_LABELS[s.status] || s.status)}${s.hold_reason ? ' (' + escP(s.hold_reason) + ')' : ''}
+              <button type="button" class="filter-btn" disabled title="별도 승인 전 비활성화" style="margin-left:6px;">지급(비활성)</button>
+            </div>`;
+          }).join('') : '<span class="req-meta">정산 행 없음</span>'}
+        </div>
+        <div style="display:flex; gap:6px; flex-wrap:wrap; margin-top:10px;">
+          <button type="button" class="filter-btn" data-pay-act="recheck">PG 상태 재확인</button>
+          ${r.status === 'matched' ? '<button type="button" class="filter-btn" data-pay-act="complete">작업 완료 처리</button>' : ''}
+          ${['matched', 'completed'].includes(r.status) && p.status === 'paid' ? '<button type="button" class="filter-btn" data-pay-act="dispute">분쟁 등록</button>' : ''}
+          ${r.status === 'disputed' ? '<button type="button" class="filter-btn" data-pay-act="resolve-complete">분쟁 종료(작업 완료)</button><button type="button" class="filter-btn" data-pay-act="resolve-continue">분쟁 종료(작업 계속)</button>' : ''}
+          ${['paid', 'duplicate_paid', 'amount_mismatch', 'needs_review'].includes(p.status) ? '<button type="button" class="filter-btn" data-pay-act="refund">환불 요청</button>' : ''}
+          ${p.status === 'refund_pending' ? '<button type="button" class="filter-btn" data-pay-act="withdraw">환불 요청 철회</button>' : ''}
+        </div>`;
+      card.querySelectorAll('[data-pay-act]').forEach(btn => btn.addEventListener('click', () => onPaymentAction(btn.dataset.payAct, p)));
+      listEl.appendChild(card);
+    });
+  }
+
+  async function onPaymentAction(act, p) {
+    if (act === 'recheck') {
+      const { data, error } = await supabaseClient.functions.invoke('payment-complete', { body: { paymentId: p.payment_id } });
+      let res = data;
+      if (error) { try { res = await error.context.json(); } catch (e) { res = null; } }
+      alert('PG 확인 결과: ' + ((res && (res.message || res.result)) || '확인 실패'));
+      return loadPayments();
+    }
+    if (act === 'complete') {
+      if (!confirm('작업 완료로 처리할까요? 정산이 지급 대기 상태가 됩니다. (실제 지급은 비활성화)')) return;
+      return adminRpc('admin_mark_work_completed', { p_request_id: p.request_id }, '작업 완료 처리되었습니다.');
+    }
+    if (act === 'dispute') {
+      const reason = prompt('분쟁 사유를 입력하세요.');
+      if (!reason) return;
+      return adminRpc('admin_open_dispute', { p_request_id: p.request_id, p_reason: reason }, '분쟁이 등록되고 정산이 보류되었습니다.');
+    }
+    if (act === 'resolve-complete' || act === 'resolve-continue') {
+      const note = prompt('처리 메모(선택)') || null;
+      return adminRpc('admin_resolve_dispute', { p_request_id: p.request_id, p_outcome: act === 'resolve-complete' ? 'completed' : 'matched', p_note: note }, '분쟁이 종료되었습니다.');
+    }
+    if (act === 'refund') {
+      const reason = prompt('환불 사유를 입력하세요. (실제 환불은 PortOne 콘솔에서 취소 후 "PG 상태 재확인")');
+      if (!reason) return;
+      return adminRpc('admin_request_refund', { p_payment_id: p.payment_id, p_reason: reason }, '환불 요청으로 표시하고 정산을 보류했습니다.');
+    }
+    if (act === 'withdraw') {
+      if (!confirm('환불 요청을 철회할까요?')) return;
+      return adminRpc('admin_withdraw_refund', { p_payment_id: p.payment_id, p_note: null }, '환불 요청을 철회했습니다.');
+    }
   }
 
   loadRequests();

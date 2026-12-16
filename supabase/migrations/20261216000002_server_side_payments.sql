@@ -85,7 +85,9 @@ create policy payments_owner_or_admin_read on public.payments
 -- ---------------------------------------------------------------------
 -- 3. 결제 준비 (로그인 사용자 호출)
 -- ---------------------------------------------------------------------
-create or replace function public.create_payment_intent(p_request_id uuid)
+-- 반환 형식이 다음 마이그레이션(20261217000001)에서 바뀌므로, 재적용해도 되도록 먼저 지운다
+drop function if exists public.create_payment_intent(uuid);
+create function public.create_payment_intent(p_request_id uuid)
 returns table (payment_id text, amount integer, order_name text)
 language plpgsql
 security definer

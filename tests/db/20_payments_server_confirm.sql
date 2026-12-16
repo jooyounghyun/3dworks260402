@@ -100,8 +100,11 @@ grant all on intents to authenticated, service_role;
 begin;
 set local role authenticated;
 set local request.jwt.claim.sub = '00000000-0000-0000-0000-00000000000c';
+-- 30분이 지난 결제 준비는 재사용하지 않으므로, 서로 다른 결제 3건을 만들기 위해 앞 건의 생성 시각을 1시간 전으로 옮김
 insert into intents select 'A', payment_id, amount from public.create_payment_intent(:R1);
+reset role; update public.payments set created_at = created_at - interval '1 hour'; set local role authenticated;
 insert into intents select 'B', payment_id, amount from public.create_payment_intent(:R1);
+reset role; update public.payments set created_at = created_at - interval '1 hour'; set local role authenticated;
 insert into intents select 'C', payment_id, amount from public.create_payment_intent(:R1);
 select t.eq((select amount from intents where label = 'A'), 1100000,
   '[서버 금액] 선택 견적 850,000 + 250,000 = 1,100,000원 (브라우저 계산 없음)');
@@ -161,6 +164,7 @@ begin;
 set local role authenticated;
 set local request.jwt.claim.sub = '00000000-0000-0000-0000-00000000000c';
 insert into intents select 'R3-1', payment_id, amount from public.create_payment_intent(:R3);
+reset role; update public.payments set created_at = created_at - interval '1 hour'; set local role authenticated;
 insert into intents select 'R3-2', payment_id, amount from public.create_payment_intent(:R3);
 commit;
 
@@ -182,12 +186,12 @@ begin;
 set local role authenticated;
 set local request.jwt.claim.sub = '00000000-0000-0000-0000-00000000000c';
 insert into intents select 'R4', payment_id, amount from public.create_payment_intent(:R4);
-select t.eq((select amount from intents where label = 'R4'), 170000, '[서버 금액] R4 선택 1건 = 170,000원');
+select t.eq((select amount from intents where label = 'R4'), 180000, '[서버 금액] R4 인력 1명·1일 = 인건비 170,000 + 사업자 수수료 10,000');
 commit;
 update public.offers set status = 'selected' where request_id = :R4;   -- postgres(관리자 SQL) 로 선택 추가
 begin;
 set local role service_role;
-select t.eq(public.confirm_payment_match((select payment_id from intents where label='R4'), 170000, 'KRW', 'tx-r4', 'PAID'),
+select t.eq(public.confirm_payment_match((select payment_id from intents where label='R4'), 180000, 'KRW', 'tx-r4', 'PAID'),
   'needs_review', '[검증] 결제 준비 후 선택 견적이 바뀌면 needs_review (자동 확정 안 함)');
 select t.eq((select status from public.work_requests where id = :R4), 'payment_pending', '[검증] needs_review 시 의뢰 미확정');
 commit;

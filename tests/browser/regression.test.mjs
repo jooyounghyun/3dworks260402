@@ -114,7 +114,8 @@ const PAY_CFG = `
       if (q.table === 'payments') return { data: [{ payment_id: '${PID}', status: 'ready' }], error: null };
     },
     rpc: (fn, args) => fn === 'create_payment_intent'
-      ? { data: [{ payment_id: '${PID}', amount: 1100000, order_name: '3D해결사 작업 매칭 (2건)' }], error: null }
+      ? { data: [{ payment_id: '${PID}', amount: 1100000, order_name: '3D해결사 공사 대금 (2건)',
+                   breakdown: { service_kind: 'team', contract_total: 1100000, customer_fee: 0, customer_total: 1100000 } }], error: null }
       : { data: null, error: null },
     invoke: (name, body) => name === 'payment-complete' ? { data: { result: 'matched', message: 'ok' }, error: null } : { data: {}, error: null },
   };`;
@@ -136,7 +137,7 @@ test('[결제] PC 결제: 금액은 서버가 정하고, 확정은 서버(paymen
   assert.deepEqual(fn.body, { paymentId: PID }, '브라우저는 paymentId 만 보냄(금액 안 보냄)');
   assert.ok(!all.some((c) => c.table === 'work_requests' && c.op === 'update'), '브라우저가 의뢰 상태를 직접 바꾸지 않음');
   assert.ok(!all.some((c) => c.table === 'offers' && c.op === 'select' && String(c.cols).includes('price')), '브라우저가 견적 가격으로 금액을 계산하지 않음');
-  assert.ok(dialogs.some((d) => d.includes('1,100,000원')), '결제 전 서버 금액 안내');
+  assert.ok(dialogs.some((d) => d.includes('공사대금 1,100,000원 (의뢰자 수수료 없음)') && d.includes('결제 금액 1,100,000원')), '결제 전 서버 금액 내역 안내');
   await page.waitForFunction(() => true);
   assert.ok(dialogs.some((d) => d.includes('매칭이 확정')), dialogs.join(' | '));
   await context.close();
@@ -238,5 +239,52 @@ test('[관리자] 창립 멤버 저장은 관리자 전용 RPC 로 보낸다', a
   assert.ok(!all.some((c) => c.table === 'profiles' && c.op === 'update'), '직접 update 하지 않음');
   await new Promise((r) => setTimeout(r, 100));
   assert.ok(dialogs.includes('저장되었습니다.'));
+  await context.close();
+});
+
+test('[결제] 개인 작업자 매칭: 결제 전 인건비·사업자 수수료 내역을 서버 값으로 안내', async () => {
+  const cfg = PAY_CFG.replace(`{ data: [{ payment_id: '${PID}', amount: 1100000, order_name: '3D해결사 공사 대금 (2건)',
+                   breakdown: { service_kind: 'team', contract_total: 1100000, customer_fee: 0, customer_total: 1100000 } }], error: null }`,
+    `{ data: [{ payment_id: '${PID}', amount: 900000, order_name: '3D해결사 인력 매칭 (2명 · 3일)',
+       breakdown: { service_kind: 'manpower', workers: 2, days: 3, labor_total: 840000, business_fee: 60000, customer_total: 900000 } }], error: null }`);
+  assert.notEqual(cfg, PAY_CFG);
+  const { page, dialogs, context } = await openPage('/', cfg);
+  await page.waitForSelector('#myPageBtn');
+  await page.click('#myPageBtn');
+  await page.waitForFunction(() => [...document.querySelectorAll('#myPageRequestHistory button')].some((b) => b.innerText === '결제하기'));
+  await page.evaluate(() => [...document.querySelectorAll('#myPageRequestHistory button')].find((b) => b.innerText === '결제하기').click());
+  await page.waitForFunction(() => (window.__portoneRequests || []).length > 0);
+  const d = dialogs.find((x) => x.includes('인건비'));
+  assert.ok(d && d.includes('인건비 840,000원 (2명 × 3일)') && d.includes('사업자 수수료 60,000원 (1인 1일 10,000원)') && d.includes('결제 금액 900,000원'), d);
+  assert.equal((await page.evaluate(() => window.__portoneRequests[0])).totalAmount, 900000);
+  await context.close();
+});
+
+test('[관리자] 결제·정산 탭: 관리 작업은 관리자 RPC 로만, 지급 버튼은 비활성', async () => {
+  const { page, dialogs, context } = await openPage('/admin.html', `
+    const session = { user: { id: 'admin-1', user_metadata: {} }, access_token: 'x' };
+    return { session,
+      table: (q) => {
+        if (q.table === 'profiles' && q.single) return { data: { is_admin: true }, error: null };
+        if (q.table === 'payments') return { data: [{ id: 'p-uuid', payment_id: '${PID}', request_id: 'req-1', amount: 900000, status: 'paid', service_kind: 'manpower',
+          breakdown: { service_kind: 'manpower', policy_version: 'v1-2026-12-16', workers: 2, days: 3, labor_total: 840000, business_fee: 60000, payee_fee_total: 84000 },
+          created_at: '2026-12-16T00:00:00Z' }], error: null };
+        if (q.table === 'work_requests') return { data: [{ id: 'req-1', request_type: 'manpower', status: 'matched' }], error: null };
+        if (q.table === 'settlements') return { data: [{ id: 's1', payment_id: 'p-uuid', payee_id: 'w1', gross_amount: 450000, payee_fee: 45000, payout_amount: 405000, status: 'scheduled' }], error: null };
+        if (q.table === 'profiles') return { data: [{ id: 'w1', phone: '01000000001' }], error: null };
+      },
+      rpc: () => ({ data: 'ok', error: null }) };`);
+  page.on('dialog', () => {});
+  await page.click('[data-admin-tab="payments"]');
+  await page.waitForSelector('[data-pay-act="complete"]');
+  const text = await page.locator('#paymentsList').innerText();
+  assert.ok(text.includes('인건비 840,000원 + 사업자 수수료 60,000원 (2명 × 3일)'), text);
+  assert.ok(text.includes('총액 450,000원 − 수수료 45,000원 = 405,000원'), text);
+  assert.ok(await page.locator('#paymentsList button:has-text("지급(비활성)")').isDisabled(), '지급 버튼 비활성');
+  await page.click('[data-pay-act="complete"]');
+  await page.waitForFunction(() => window.__calls.some((c) => c.kind === 'rpc'));
+  const rpc = (await calls(page)).find((c) => c.kind === 'rpc');
+  assert.deepEqual(rpc, { kind: 'rpc', fn: 'admin_mark_work_completed', args: { p_request_id: 'req-1' } });
+  assert.ok(!(await calls(page)).some((c) => ['payments', 'settlements', 'work_requests'].includes(c.table) && c.op !== 'select'), '테이블 직접 변경 없음');
   await context.close();
 });

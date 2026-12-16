@@ -34,6 +34,10 @@ const MESSAGES: Record<string, string> = {
   store_mismatch: "결제 정보를 확인할 수 없습니다. 고객센터로 문의해주세요.",
   not_found: "결제 정보를 찾을 수 없습니다.",
   invalid_state: "처리할 수 없는 결제 상태입니다. 고객센터로 문의해주세요.",
+  cancelled: "결제가 취소되었습니다.",
+  refunded: "결제가 환불(취소) 처리되었습니다.",
+  already_refunded: "이미 환불(취소)된 결제입니다.",
+  partially_refunded: "결제 금액 일부가 환불되었습니다. 담당자가 확인 후 연락드릴게요.",
 };
 
 Deno.serve(async (req) => {
@@ -73,7 +77,13 @@ Deno.serve(async (req) => {
     .eq("payment_id", paymentId)
     .maybeSingle();
   if (rowError) return json({ error: "db_error" }, 500);
-  if (!row || row.user_id !== userData.user.id) return json({ result: "not_found", message: MESSAGES.not_found }, 404);
+  // 본인 결제가 아니면 관리자만 허용 (관리자 화면의 "PG 상태 재확인")
+  let allowed = !!row && row.user_id === userData.user.id;
+  if (row && !allowed) {
+    const { data: me } = await admin.from("profiles").select("is_admin").eq("id", userData.user.id).maybeSingle();
+    allowed = !!me?.is_admin;
+  }
+  if (!row || !allowed) return json({ result: "not_found", message: MESSAGES.not_found }, 404);
 
   // 4) PortOne 조회 → DB 에서 원자적 확정
   try {
@@ -82,7 +92,7 @@ Deno.serve(async (req) => {
       rpc: (fn, args) => admin.rpc(fn, args),
       expectedStoreId: Deno.env.get("PORTONE_STORE_ID") ?? undefined,
     });
-    if (result !== "matched" && result !== "already_paid" && result !== "pending" && result !== "failed") {
+    if (["amount_mismatch", "duplicate_paid", "needs_review", "store_mismatch", "invalid_state", "partially_refunded"].includes(result)) {
       console.warn("payment-complete: 확인 필요", { paymentId, result });
     }
     return json({ result, requestId: row.request_id, message: MESSAGES[result] ?? "" });

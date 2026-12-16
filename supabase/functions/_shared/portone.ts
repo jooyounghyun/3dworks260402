@@ -13,7 +13,7 @@ export interface PortOnePayment {
   storeId?: string;
   transactionId?: string;
   currency?: string;
-  amount?: { total?: number };
+  amount?: { total?: number; cancelled?: number };
   failure?: { reason?: string; pgMessage?: string };
 }
 
@@ -60,7 +60,11 @@ export type SyncResult =
   | "not_found"
   | "store_mismatch"
   | "pending"
-  | "failed";
+  | "failed"
+  | "cancelled"
+  | "refunded"
+  | "already_refunded"
+  | "partially_refunded";
 
 export interface SyncDeps {
   getPayment: (paymentId: string) => Promise<PortOnePayment | null>;
@@ -100,8 +104,7 @@ export async function syncPayment(paymentId: string, deps: SyncDeps): Promise<Sy
       if (error) throw new Error(`confirm_payment_match 실패: ${error.message}`);
       return data as SyncResult;
     }
-    case "FAILED":
-    case "CANCELLED": {
+    case "FAILED": {
       const { error } = await deps.rpc("mark_payment_failed", {
         p_payment_id: paymentId,
         p_portone_status: payment.status,
@@ -110,8 +113,21 @@ export async function syncPayment(paymentId: string, deps: SyncDeps): Promise<Sy
       if (error) throw new Error(`mark_payment_failed 실패: ${error.message}`);
       return "failed";
     }
+    case "CANCELLED":
+    case "PARTIAL_CANCELLED": {
+      // 결제 전 취소는 cancelled, 확정된 결제의 취소는 환불(refunded / partially_refunded)로 기록
+      const cancelled = payment.amount?.cancelled;
+      const { data, error } = await deps.rpc("record_pg_cancellation", {
+        p_payment_id: paymentId,
+        p_portone_status: payment.status,
+        p_cancelled_amount: typeof cancelled === "number" && Number.isSafeInteger(cancelled) ? cancelled : null,
+        p_reason: null,
+      });
+      if (error) throw new Error(`record_pg_cancellation 실패: ${error.message}`);
+      return data as SyncResult;
+    }
     default:
-      // READY, PENDING, VIRTUAL_ACCOUNT_ISSUED, PARTIAL_CANCELLED 등은 확정하지 않음
+      // READY, PENDING, VIRTUAL_ACCOUNT_ISSUED 등은 확정하지 않음
       return "pending";
   }
 }

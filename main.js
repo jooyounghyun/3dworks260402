@@ -911,7 +911,7 @@ document.addEventListener('DOMContentLoaded', () => {
     demolition: '철거', waste: '폐기물 처리', restoration: '원상복구',
     electric: '전기 공사', pipe: '하수구·누수', manpower: '인력 지원'
   };
-  const STATUS_LABELS = { pending: '접수 대기', payment_pending: '결제 대기', matched: '매칭 완료', completed: '완료', cancelled: '취소됨' };
+  const STATUS_LABELS = { pending: '접수 대기', payment_pending: '결제 대기', matched: '매칭 완료', completed: '완료', disputed: '분쟁 중', cancelled: '취소됨' };
 
   // '아무때나 3시간' 의뢰: 인력이 정해진 뒤 의뢰자가 시작 시각을 확정 (근로계약서에 시각이 들어가야 해서)
   async function confirmManpowerTime(r, userId) {
@@ -1109,7 +1109,7 @@ document.addEventListener('DOMContentLoaded', () => {
       let itemsRows = '';
       try {
         const its = JSON.parse(fields.manpowerItemsJson || '[]');
-        itemsRows = its.map(i => `<div style="display:flex; justify-content:space-between; padding:5px 0; border-bottom:1px solid #f0ece2; font-size:12px;"><span style="color:#6c6f76;">요청 인력</span><span style="color:#23262b; text-align:right; max-width:65%;">${i.name} × ${i.count}명 · 1인 ${Number(i.worker_wage != null ? i.worker_wage : i.unit_wage).toLocaleString()}원</span></div>`).join('');
+        itemsRows = its.map(i => `<div style="display:flex; justify-content:space-between; padding:5px 0; border-bottom:1px solid #f0ece2; font-size:12px;"><span style="color:#6c6f76;">요청 인력</span><span style="color:#23262b; text-align:right; max-width:65%;">${i.name} × ${i.count}명 · ${i.labor_wage != null ? `1일 인건비 ${Number(i.labor_wage).toLocaleString()}원 (수수료 10% 차감 후 ${Number(i.worker_wage).toLocaleString()}원)` : `1인 ${Number(i.worker_wage != null ? i.worker_wage : i.unit_wage).toLocaleString()}원`}</span></div>`).join('');
       } catch (e) { /* 이전 형식의 요청은 무시 */ }
       const selectionRows = Object.entries(selections)
         .map(([k, v]) => `<div style="display:flex; justify-content:space-between; padding:5px 0; border-bottom:1px solid #f0ece2; font-size:12px;"><span style="color:#6c6f76;">${SELECTION_LABEL_MAP[k] || k}</span><span style="color:#23262b; text-align:right; max-width:65%;">${(v || []).join(', ')}</span></div>`)
@@ -1136,7 +1136,7 @@ document.addEventListener('DOMContentLoaded', () => {
         </div>
         <div class="offer-form-${r.id}" style="display:none; margin-top:12px; padding-top:12px; border-top:1px dashed #ddd6c5;">
           <div class="input-group">
-            <input type="text" inputmode="numeric" id="offerPrice-${r.id}" placeholder="제시 견적가 (원, 숫자만 · 예: 850000)">
+            <input type="text" inputmode="numeric" id="offerPrice-${r.id}" placeholder="${r.request_type === 'manpower' ? '1일 인건비 (원, 숫자만 · 예: 150000)' : '공사 계약 금액 (원, 숫자만 · 예: 850000)'}">
           </div>
           <div class="input-group">
             <input type="text" id="offerDate-${r.id}" placeholder="작업 가능일 (예: 이번 주 목요일)">
@@ -1651,6 +1651,20 @@ document.addEventListener('DOMContentLoaded', () => {
     return Number(n).toLocaleString('ko-KR') + '원';
   }
 
+  // 서버가 계산한 결제 내역을 결제 전에 보여줌 (금액 계산은 서버만 함)
+  function describePaymentBreakdown(intent) {
+    const b = intent.breakdown || {};
+    if (b.service_kind === 'manpower') {
+      return '인건비 ' + formatWon(b.labor_total) + ' (' + b.workers + '명 × ' + b.days + '일)\n'
+        + '사업자 수수료 ' + formatWon(b.business_fee) + ' (1인 1일 ' + formatWon(b.business_fee / Math.max(1, b.workers * b.days)) + ')\n'
+        + '결제 금액 ' + formatWon(intent.amount);
+    }
+    if (b.service_kind === 'team') {
+      return '공사대금 ' + formatWon(b.contract_total) + ' (의뢰자 수수료 없음)\n결제 금액 ' + formatWon(intent.amount);
+    }
+    return '결제 금액은 ' + formatWon(intent.amount) + '입니다.';
+  }
+
   const PENDING_PAYMENT_KEY = 'pendingPayment';
   function rememberPendingPayment(info) {
     try { localStorage.setItem(PENDING_PAYMENT_KEY, JSON.stringify({ ...info, at: Date.now() })); } catch (e) {}
@@ -1701,7 +1715,7 @@ document.addEventListener('DOMContentLoaded', () => {
       alert('결제를 시작할 수 없습니다.\n' + ((intentErr && intentErr.message) || ''));
       return;
     }
-    if (!window.confirm('결제 금액은 ' + formatWon(intent.amount) + '입니다. 결제를 진행할까요?')) return;
+    if (!window.confirm(describePaymentBreakdown(intent) + '\n\n결제를 진행할까요?')) return;
 
     // 2) 모바일 리디렉트 대비 기록 (없어져도 서버·웹훅으로 확정되므로 보조 수단)
     rememberPendingPayment({ requestId, paymentId: intent.payment_id });
@@ -2489,16 +2503,24 @@ document.addEventListener('DOMContentLoaded', () => {
     const fee = (name && name.indexOf('개인장비지참') >= 0) ? MP_EQUIP_FEE : 0;
     return mpAdjustLabor(base - fee) + fee;
   }
-  // 의뢰인에게 보여주는 단가: 인건비에 매칭 수수료 10%를 이미 얹고, 만원 단위로 올림. 개인장비지참 장비비는 올리지 않는다.
-  // (근로자에게 보이는 금액은 mpWorkerPay: 의뢰인 단가에서 1만원만 뺀 값)
-  function mpPrice(base, name) {
+  // 수수료 정책 (대표 확정 2026-12-16, 서버 fee_policies 'manpower' v1-2026-12-16 과 같은 값)
+  //  - 사업자 수수료: 작업자 1인 1일 10,000원 (반일도 동일)
+  //  - 작업자 수수료: 실제 인건비의 10% (원 미만 버림)
+  // 여기 금액은 화면 안내용 "예상" 금액이며, 실제 결제·정산 금액은 서버(create_payment_intent)가 정책 버전으로 계산한다.
+  const MP_BUSINESS_FEE_PER_WORKER_DAY = 10000;
+  const MP_WORKER_FEE_RATE = 0.10;
+  // 1인 1일 인건비 (시간대 반영). 개인장비지참 장비비는 근무시간과 상관없이 줄이지 않는다.
+  function mpLabor(base, name) {
     const fee = (name && name.indexOf('개인장비지참') >= 0) ? MP_EQUIP_FEE : 0;
-    const labor = mpAdjustLabor(base - fee);
-    return Math.ceil((labor * 11) / 100000) * 10000 + fee;
+    return mpAdjustLabor(base - fee) + fee;
   }
-  // 인력을 하는 분(근로자)에게 보이는 단가 = 의뢰인 단가 - 1만원. 이 1만원은 의뢰인이 내는 매칭 수수료이며 근로자 부담이 아니다.
-  const MP_PLATFORM_FEE = 10000;
-  function mpWorkerPay(base, name) { return mpPrice(base, name) - MP_PLATFORM_FEE; }
+  // 사업자(의뢰인)가 내는 1인 1일 금액 = 인건비 + 사업자 수수료
+  function mpPrice(base, name) { return mpLabor(base, name) + MP_BUSINESS_FEE_PER_WORKER_DAY; }
+  // 작업자가 받는 1인 1일 예상 금액 = 인건비 − 인건비의 10%
+  function mpWorkerPay(base, name) {
+    const labor = mpLabor(base, name);
+    return labor - Math.floor(labor * MP_WORKER_FEE_RATE);
+  }
   function mpAdjustLabor(base) {
     const h = mpWorkHours();
     if (h == null) return base;
@@ -2617,7 +2639,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (json) {
       json.value = JSON.stringify(mpState.items.map(i => ({
         group: i.group, trade: i.trade, name: i.name,
-        base_wage: i.base, unit_wage: mpPrice(i.base, i.name), worker_wage: mpWorkerPay(i.base, i.name), count: i.count
+        base_wage: i.base, labor_wage: mpLabor(i.base, i.name), unit_wage: mpPrice(i.base, i.name), worker_wage: mpWorkerPay(i.base, i.name), count: i.count
       })));
     }
   }
