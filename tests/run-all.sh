@@ -15,3 +15,6 @@ node --test tests/browser/regression.test.mjs
 echo
 echo "### 4) 관리자 권한 핫픽스 운영 적용 패키지 (사전점검→적용→사후점검→롤백→재적용)"
 bash tests/db/hotfix_package.sh
+echo
+echo "### 5) 화면 코드의 profiles 조회 컬럼 = 운영 DB 24개 컬럼"
+node --test tests/browser/profiles-columns.test.mjs

@@ -53,8 +53,6 @@ select t.expect_error($$insert into public.profiles (id, phone, user_type, is_ad
   '42501', '[차단] 가입 시 is_admin=true 지정');
 select t.expect_error($$insert into public.profiles (id, user_type, founding_member) values (auth.uid(), 'company', true)$$,
   '42501', '[차단] 가입 시 founding_member=true 지정');
-select t.expect_error($$insert into public.profiles (id, user_type, completed_count) values (auth.uid(), 'company', 99)$$,
-  '42501', '[차단] 가입 시 completed_count 지정');
 select t.expect_error($$insert into public.profiles (id, user_type) values (auth.uid(), 'admin')$$,
   '22023', '[차단] 허용되지 않은 user_type(admin) 으로 가입');
 rollback;
@@ -67,8 +65,6 @@ select t.expect_error($$update public.profiles set is_admin = true where id = au
   '42501', '[차단] 본인 is_admin 을 true 로 변경');
 select t.expect_error($$update public.profiles set founding_member = true where id = auth.uid()$$,
   '42501', '[차단] 본인 founding_member 변경');
-select t.expect_error($$update public.profiles set completed_count = 100 where id = auth.uid()$$,
-  '42501', '[차단] 본인 completed_count 변경');
 select t.expect_error($$insert into public.profiles (id, user_type) values (auth.uid(), 'user')
                         on conflict (id) do update set is_admin = true$$,
   '42501', '[차단] upsert(on conflict) 로 is_admin 변경');
@@ -76,9 +72,9 @@ select t.expect_error($$update public.profiles set id = '00000000-0000-0000-0000
   '42501', '[차단] 본인 id 를 관리자 id 로 변경');
 select t.expect_error($$update public.profiles set user_type = 'admin' where id = auth.uid()$$,
   '22023', '[차단] user_type 을 임의 값(admin)으로 변경');
-select t.expect_error($$select public.admin_update_profile_flags('00000000-0000-0000-0000-00000000000e', true, null, null)$$,
+select t.expect_error($$select public.admin_update_profile_flags('00000000-0000-0000-0000-00000000000e', true, null)$$,
   '42501', '[차단] 일반 회원이 관리자 RPC 로 자기 자신을 관리자로 지정');
-select t.expect_error($$select public.admin_update_profile_flags('00000000-0000-0000-0000-000000000001', null, true, null)$$,
+select t.expect_error($$select public.admin_update_profile_flags('00000000-0000-0000-0000-000000000001', null, true)$$,
   '42501', '[차단] 일반 회원이 관리자 RPC 로 다른 회원 창립멤버 지정');
 select t.eq(public.current_user_is_admin(), false, '일반 회원 current_user_is_admin() = false');
 select t.eq((select count(*) from public.admin_audit_log), 0::bigint, '[차단] 일반 회원은 감사 로그를 볼 수 없음');
@@ -92,11 +88,25 @@ select t.eq((select is_admin from public.profiles where id = '00000000-0000-0000
 
 begin;
 set local role anon;
-select t.expect_error($$select public.admin_update_profile_flags('00000000-0000-0000-0000-00000000000e', true, null, null)$$,
+select t.expect_error($$select public.admin_update_profile_flags('00000000-0000-0000-0000-00000000000e', true, null)$$,
   '42501', '[차단] 비로그인(anon)이 관리자 RPC 호출');
 select t.expect_error($$update public.profiles set is_admin = true$$,
   '42501', '[차단] 비로그인(anon)이 profiles 수정');
+select t.expect_error($$insert into public.profiles (id, user_type) values ('00000000-0000-0000-0000-0000000000ee', 'user')$$,
+  '42501', '[차단] 비로그인(anon)이 profiles 추가');
 rollback;
+
+-- 운영처럼 보호 컬럼에 컬럼 단위 권한이 따로 있었어도 모두 회수됐는지 (anon·authenticated)
+select t.eq((select count(*) from pg_roles r cross join (values ('is_admin'), ('founding_member')) c(col)
+              where r.rolname in ('anon', 'authenticated')
+                and (has_column_privilege(r.rolname, 'public.profiles', c.col, 'UPDATE')
+                  or has_column_privilege(r.rolname, 'public.profiles', c.col, 'INSERT'))), 0::bigint,
+  '[권한] anon·authenticated 의 보호 컬럼 INSERT/UPDATE 권한 0개');
+select t.eq((select count(*) from information_schema.columns
+              where table_schema = 'public' and table_name = 'profiles'
+                and (has_column_privilege('anon', 'public.profiles', column_name, 'UPDATE')
+                  or has_column_privilege('anon', 'public.profiles', column_name, 'INSERT'))), 0::bigint,
+  '[권한] anon 은 profiles 어떤 컬럼도 쓰기 불가');
 
 -- 2중 방어: 누군가 실수로 is_admin 컬럼 권한을 다시 열어도 트리거가 막는지
 begin;
@@ -136,27 +146,36 @@ update public.profiles set worker_types = array['철거'] where id = auth.uid();
 select t.eq((select visa_type from public.profiles where id = auth.uid()), 'E-9', '[회귀] 구직자 마이페이지 정보·공종 저장 성공');
 commit;
 
+-- 회귀: 회원 탈퇴 신청 (main.js requestDeletion 그대로, 운영에만 있던 deletion_requested_at 컬럼)
+begin;
+set local role authenticated;
+set local request.jwt.claim.sub = '00000000-0000-0000-0000-00000000000f';
+update public.profiles set deletion_requested_at = now() where id = auth.uid();
+select t.ok((select deletion_requested_at is not null from public.profiles where id = auth.uid()), '[회귀] 회원 탈퇴 신청 저장 성공');
+rollback;
+
 -- ---------- 2. 관리자 전용 경로 ----------
 begin;
 set local role authenticated;
 set local request.jwt.claim.sub = '00000000-0000-0000-0000-00000000000a';
 select t.eq(public.current_user_is_admin(), true, '관리자 current_user_is_admin() = true');
-select t.ok((public.admin_update_profile_flags('00000000-0000-0000-0000-000000000001', null, true, null) ->> 'founding_member')::boolean,
+select t.ok((public.admin_update_profile_flags('00000000-0000-0000-0000-000000000001', null, true) ->> 'founding_member')::boolean,
   '[관리자] RPC 로 업체 창립멤버 지정 성공');
-select t.eq((public.admin_update_profile_flags('00000000-0000-0000-0000-000000000001', null, null, 7) ->> 'completed_count')::int, 7,
-  '[관리자] RPC 로 완료 건수 수정 성공');
-select t.ok((public.admin_update_profile_flags('00000000-0000-0000-0000-00000000000c', true, null, null) ->> 'is_admin')::boolean,
+select t.ok((public.admin_update_profile_flags('00000000-0000-0000-0000-00000000000c', true, null) ->> 'is_admin')::boolean,
   '[관리자] RPC 로 다른 회원 관리자 지정 성공');
-select t.ok(not (public.admin_update_profile_flags('00000000-0000-0000-0000-00000000000c', false, null, null) ->> 'is_admin')::boolean,
+select t.ok(not (public.admin_update_profile_flags('00000000-0000-0000-0000-00000000000c', false, null) ->> 'is_admin')::boolean,
   '[관리자] RPC 로 다른 회원 관리자 해제 성공');
-select t.expect_error($$select public.admin_update_profile_flags('00000000-0000-0000-0000-00000000000a', false, null, null)$$,
+select t.expect_error($$select public.admin_update_profile_flags('00000000-0000-0000-0000-00000000000a', false, null)$$,
   '42501', '[관리자] 자기 자신 관리자 해제는 거부');
-select t.expect_error($$select public.admin_update_profile_flags('00000000-0000-0000-0000-000000000001', null, null, -1)$$,
-  '22023', '[관리자] 음수 완료 건수 거부');
-select t.expect_error($$select public.admin_update_profile_flags('00000000-0000-0000-0000-0000000000ff', null, true, null)$$,
+select t.expect_error($$select public.admin_update_profile_flags('00000000-0000-0000-0000-000000000001', null, true, 7)$$,
+  '42883', '[관리자] 운영에 없는 completed_count 를 받는 이전 4인자 RPC 는 없음');
+-- 운영의 기존 is_admin() 함수·관리자 조회 정책과 호환
+select t.eq(public.is_admin(), true, '[호환] 기존 is_admin() 함수 그대로 동작');
+select t.ok((select count(*) from public.profiles) >= 5, '[호환] 관리자는 기존 정책으로 전체 회원 조회 가능');
+select t.expect_error($$select public.admin_update_profile_flags('00000000-0000-0000-0000-0000000000ff', null, true)$$,
   'P0002', '[관리자] 없는 회원 지정 시 오류');
-select t.eq((select count(*) from public.admin_audit_log where action = 'update_profile_flags'), 4::bigint,
-  '[관리자] 변경 4건이 감사 로그에 기록됨');
+select t.eq((select count(*) from public.admin_audit_log where action = 'update_profile_flags'), 3::bigint,
+  '[관리자] 변경 3건이 감사 로그에 기록됨');
 -- 기존 admin.html 방식(직접 update)은 이제 막힘 → admin.html 은 RPC 로 바꿈
 select t.expect_error($$update public.profiles set founding_member = false where id = '00000000-0000-0000-0000-000000000001'$$,
   '42501', '[관리자] 직접 update 로 founding_member 변경은 막힘(RPC 사용해야 함)');
@@ -168,7 +187,7 @@ select t.eq((select founding_member from public.profiles where id = '00000000-00
 -- 서버(service_role) 경로는 계속 가능
 begin;
 set local role service_role;
-update public.profiles set completed_count = 8 where id = '00000000-0000-0000-0000-000000000001';
-select t.eq((select completed_count from public.profiles where id = '00000000-0000-0000-0000-000000000001'), 8,
+update public.profiles set founding_member = false where id = '00000000-0000-0000-0000-000000000001';
+select t.eq((select founding_member from public.profiles where id = '00000000-0000-0000-0000-000000000001'), false,
   '[서버] service_role 은 보호 컬럼 변경 가능');
 rollback;

@@ -9,6 +9,7 @@
 begin;
 drop trigger if exists trg_guard_profile_protected_columns on public.profiles;
 grant insert, update on public.profiles to authenticated;   -- 적용 전 상태(테이블 단위 권한)로 복귀
-revoke execute on function public.admin_update_profile_flags(uuid, boolean, boolean, integer) from authenticated;
+-- anon 쓰기 권한은 화면 기능에 필요 없으므로 되돌리지 않음(적용 전에는 anon 도 쓰기 권한이 있었음)
+revoke execute on function public.admin_update_profile_flags(uuid, boolean, boolean) from authenticated;
 commit;
 -- 화면은 main 의 admin.html (직접 update) 로 되돌려야 창립 멤버 저장이 다시 동작함

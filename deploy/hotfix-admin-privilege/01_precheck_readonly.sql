@@ -10,10 +10,9 @@ select id, created_at from public.profiles where is_admin is true order by creat
 -- B. 회원 유형별 수 / 비정상 user_type
 select user_type, count(*) from public.profiles group by user_type order by 2 desc;
 
--- C. 창립 멤버·완료 건수 현황 (적용 후 일반 회원은 바꿀 수 없게 됨)
-select count(*) filter (where founding_member) as founding_members,
-       count(*) filter (where coalesce(completed_count, 0) > 0) as with_completed_count
-  from public.profiles;
+-- C. 창립 멤버 현황 (적용 후 일반 회원은 바꿀 수 없게 됨)
+--    completed_count 는 운영에 없으므로 조회하지 않음 (2026-12-21 점검에서 42703 확인)
+select count(*) filter (where founding_member) as founding_members from public.profiles;
 
 -- D. profiles 컬럼 목록 (마이그레이션이 이 목록으로 컬럼 권한을 다시 부여함)
 select ordinal_position, column_name, data_type, column_default
@@ -21,7 +20,7 @@ select ordinal_position, column_name, data_type, column_default
  where table_schema = 'public' and table_name = 'profiles'
  order by ordinal_position;
 
--- E. 보호 대상 컬럼이 모두 있는지 (3행이어야 함)
+-- E. 보호 대상 컬럼 (운영 기준 2행: is_admin, founding_member. completed_count 는 없음이 정상)
 select column_name from information_schema.columns
  where table_schema = 'public' and table_name = 'profiles'
    and column_name in ('is_admin', 'founding_member', 'completed_count');
@@ -52,3 +51,20 @@ select 'function' as kind, proname as name from pg_proc p join pg_namespace n on
                                             'guard_profile_protected_columns', 'profile_protected_columns')
 union all
 select 'table', tablename from pg_tables where schemaname = 'public' and tablename = 'admin_audit_log';
+
+-- K. 기존 is_admin() 함수 본문 (핫픽스는 이 함수를 바꾸지 않음. 관리자 정책이 이 함수를 쓰는지 확인용)
+select p.oid::regprocedure as signature, p.prosecdef as security_definer, pg_get_functiondef(p.oid) as definition
+  from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+ where n.nspname = 'public' and p.proname = 'is_admin';
+
+-- L. 컬럼 구성이 핫픽스 검증에 쓴 24개와 같은지 (missing·extra 가 모두 비어 있어야 함)
+with expected(col) as (values
+  ('id'), ('phone'), ('user_type'), ('company_name'), ('business_reg_no'), ('worker_types'), ('address'),
+  ('bank_name'), ('bank_account_number'), ('account_holder'), ('intro'), ('specialties'), ('career_years'),
+  ('certifications'), ('portfolio_photos'), ('service_area'), ('age_range'), ('equipment'), ('is_foreign'),
+  ('visa_type'), ('founding_member'), ('is_admin'), ('created_at'), ('deletion_requested_at')),
+actual as (select column_name::text as col from information_schema.columns
+            where table_schema = 'public' and table_name = 'profiles')
+select (select count(*) from actual) as actual_count,
+       (select string_agg(col, ', ') from expected where col not in (select col from actual)) as missing,
+       (select string_agg(col, ', ') from actual where col not in (select col from expected)) as extra;

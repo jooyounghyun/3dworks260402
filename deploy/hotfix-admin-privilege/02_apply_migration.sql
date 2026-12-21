@@ -14,6 +14,14 @@
 --      서버 역할(service_role)·관리자 전용 함수(SECURITY DEFINER)는 통과.
 --   3) 관리자 전용 변경 경로: public.admin_update_profile_flags() RPC + 감사 로그.
 --
+-- 운영 DB 사전 점검(2026-12-21, Issue #6) 반영:
+--   - 운영 profiles 는 24개 컬럼이며 completed_count 가 없다. 이 파일은 completed_count 를
+--     직접 참조하지 않는다(보호 목록에는 남겨 두어, 나중에 컬럼이 생기면 자동으로 보호).
+--   - 컬럼 권한은 적용 시점의 실제 컬럼 목록(information_schema)으로 다시 부여하므로
+--     deletion_requested_at(탈퇴 신청) 등 운영에만 있는 컬럼도 그대로 쓸 수 있다.
+--   - anon 에도 INSERT/UPDATE 권한이 있었으므로 anon 은 쓰기 권한을 다시 주지 않는다.
+--   - 기존 SECURITY DEFINER 함수 public.is_admin() 과 관리자 RLS 정책은 건드리지 않는다.
+--
 -- 주의:
 --   - 테이블 단위 권한을 회수하므로, 앞으로 profiles 에 새 컬럼을 추가하면
 --     그 컬럼에 대한 GRANT INSERT/UPDATE (컬럼) 도 함께 추가해야 클라이언트가 쓸 수 있음.
@@ -28,7 +36,8 @@ begin;
 -- 0. 보호 컬럼 목록 (한 곳에서 관리)
 --    is_admin        : 관리자 여부
 --    founding_member : 창립 멤버(수수료 면제 혜택) — 관리자만 지정
---    completed_count : 완료 건수(고객에게 보이는 신뢰 지표) — 서버/관리자만 변경
+--    completed_count : 완료 건수 — 운영 DB 에는 아직 없음. 컬럼이 생기면 자동으로 보호됨
+--                      (없는 컬럼은 트리거·권한 처리에서 그냥 건너뜀)
 -- ---------------------------------------------------------------------
 create or replace function public.profile_protected_columns()
 returns text[]
@@ -130,7 +139,17 @@ declare
   insert_cols text;
   update_cols text;
 begin
-  revoke insert, update on public.profiles from anon, authenticated;
+  revoke insert, update on public.profiles from public, anon, authenticated;
+
+  -- 테이블 권한 회수와 별개로, 보호 컬럼에 따로 준 컬럼 권한이 있으면 명시적으로 회수
+  for insert_cols in
+    select quote_ident(column_name) from information_schema.columns
+     where table_schema = 'public' and table_name = 'profiles'
+       and column_name = any (public.profile_protected_columns())
+  loop
+    execute format('revoke insert (%1$s), update (%1$s) on public.profiles from public, anon, authenticated',
+                   insert_cols);
+  end loop;
 
   select string_agg(quote_ident(column_name), ', ' order by ordinal_position)
     into insert_cols
@@ -180,12 +199,15 @@ create policy admin_audit_log_admin_read on public.admin_audit_log
 --    - 자기 자신의 관리자 권한은 해제할 수 없음(실수로 관리자 0명 되는 것 방지)
 --    - null 로 넘긴 항목은 바꾸지 않음
 --    - 모든 변경은 admin_audit_log 에 기록
+--    - 운영 스키마에 맞춰 is_admin·founding_member 만 다룸 (completed_count 없음)
 -- ---------------------------------------------------------------------
+-- 이전 개발본(4개 인자, completed_count 포함)이 설치된 DB 에서도 다시 적용할 수 있게 정리
+drop function if exists public.admin_update_profile_flags(uuid, boolean, boolean, integer);
+
 create or replace function public.admin_update_profile_flags(
   p_target_id       uuid,
   p_is_admin        boolean default null,
-  p_founding_member boolean default null,
-  p_completed_count integer default null
+  p_founding_member boolean default null
 )
 returns jsonb
 language plpgsql
@@ -209,14 +231,7 @@ begin
     raise exception '자기 자신의 관리자 권한은 해제할 수 없습니다.' using errcode = '42501';
   end if;
 
-  if p_completed_count is not null and p_completed_count < 0 then
-    raise exception '완료 건수는 0 이상이어야 합니다.' using errcode = '22023';
-  end if;
-
-  select jsonb_build_object(
-           'is_admin', p.is_admin,
-           'founding_member', p.founding_member,
-           'completed_count', p.completed_count)
+  select jsonb_build_object('is_admin', p.is_admin, 'founding_member', p.founding_member)
     into v_before
     from public.profiles p
    where p.id = p_target_id
@@ -228,13 +243,9 @@ begin
 
   update public.profiles p
      set is_admin        = coalesce(p_is_admin, p.is_admin),
-         founding_member = coalesce(p_founding_member, p.founding_member),
-         completed_count = coalesce(p_completed_count, p.completed_count)
+         founding_member = coalesce(p_founding_member, p.founding_member)
    where p.id = p_target_id
-  returning jsonb_build_object(
-           'is_admin', p.is_admin,
-           'founding_member', p.founding_member,
-           'completed_count', p.completed_count)
+  returning jsonb_build_object('is_admin', p.is_admin, 'founding_member', p.founding_member)
     into v_after;
 
   insert into public.admin_audit_log (actor_id, action, target_id, detail)
@@ -245,9 +256,9 @@ begin
 end;
 $$;
 
-revoke all on function public.admin_update_profile_flags(uuid, boolean, boolean, integer)
+revoke all on function public.admin_update_profile_flags(uuid, boolean, boolean)
   from public, anon, authenticated;
-grant execute on function public.admin_update_profile_flags(uuid, boolean, boolean, integer)
+grant execute on function public.admin_update_profile_flags(uuid, boolean, boolean)
   to authenticated;
 
 -- profile_protected_columns() 는 보호 트리거가 클라이언트 역할로 호출하므로

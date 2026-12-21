@@ -52,14 +52,27 @@ create table public.profiles (
   is_foreign boolean default false,
   visa_type text,
   founding_member boolean default false,
-  completed_count integer default 0,
   is_admin boolean default false,
-  created_at timestamptz default now()
+  created_at timestamptz default now(),
+  deletion_requested_at timestamptz
 );
+-- 운영 사전 점검(2026-12-21, Issue #6) 기준 24개 컬럼: completed_count 는 운영에 없음,
+-- deletion_requested_at(탈퇴 신청, main.js 가 본인 행에 기록)은 있음.
+-- 운영의 SECURITY DEFINER 함수 is_admin() 과 관리자 정책을 재현 (정확한 본문은 사전 점검 K 로 확인)
+create or replace function public.is_admin() returns boolean
+language sql stable security definer set search_path = '' as $$
+  select coalesce((select p.is_admin from public.profiles p where p.id = auth.uid()), false)
+$$;
 alter table public.profiles enable row level security;
-create policy profiles_read on public.profiles for select to authenticated using (true);
+create policy profiles_select_own on public.profiles for select to authenticated using (auth.uid() = id);
 create policy profiles_insert_own on public.profiles for insert to authenticated with check (auth.uid() = id);
-create policy profiles_update_own on public.profiles for update to authenticated using (auth.uid() = id) with check (auth.uid() = id);
+create policy profiles_update_own on public.profiles for update to authenticated using (auth.uid() = id);
+create policy profiles_admin_select on public.profiles for select to authenticated using (public.is_admin());
+-- 업체 정보 조회(의뢰자가 견적 업체 확인): 테스트에서는 업체·작업자 프로필 조회 허용으로 근사
+create policy profiles_select_company on public.profiles for select to authenticated
+  using (user_type in ('company', 'worker'));
+-- 운영 F 블록: anon·authenticated 모두 is_admin 쓰기 권한 true. 컬럼 단위로 따로 준 권한도 남아 있는 경우를 가정
+grant insert (is_admin, founding_member), update (is_admin, founding_member) on public.profiles to anon, authenticated;
 
 create table public.work_requests (
   id uuid primary key default gen_random_uuid(),
@@ -96,4 +109,4 @@ create policy offers_update on public.offers for update to authenticated using (
   company_id = auth.uid() or exists (select 1 from public.work_requests w where w.id = request_id and w.user_id = auth.uid()));
 -- 관리자 화면에서 다른 회원의 founding_member 를 바꾸던 기존 경로(수정 전 상태)를 재현
 create policy profiles_admin_update on public.profiles for update to authenticated
-  using (exists (select 1 from public.profiles p where p.id = auth.uid() and p.is_admin));
+  using (public.is_admin());
