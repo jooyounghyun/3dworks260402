@@ -1435,7 +1435,7 @@ document.addEventListener('DOMContentLoaded', () => {
     body.innerHTML = '<p class="rv-empty">불러오는 중...</p>';
     openOverlay('companyDetailOverlay');
     const { data: p } = await supabaseClient.from('profiles')
-      .select('id, user_type, company_name, phone, intro, specialties, worker_types, career_years, certifications, equipment, service_area, portfolio_photos, completed_count')
+      .select('id, user_type, company_name, phone, intro, specialties, worker_types, career_years, certifications, equipment, service_area, portfolio_photos')
       .eq('id', companyId).maybeSingle();
     if (!p) { body.innerHTML = '<p class="rv-empty">정보를 불러오지 못했어요.</p>'; return; }
     const { data: reviews } = await supabaseClient.from('reviews')
@@ -1448,7 +1448,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const wt = Array.isArray(p.worker_types) ? p.worker_types.join(', ') : (p.worker_types || '');
     const rows = [
       ['활동 지역', p.service_area], ['경력', p.career_years ? p.career_years + '년' : ''],
-      ['완료 건수', (p.completed_count || 0) + '건'], ['직종', wt], ['보유 자격증', p.certifications], ['보유 장비', p.equipment]
+      ['직종', wt], ['보유 자격증', p.certifications], ['보유 장비', p.equipment]
     ].filter(r => r[1]).map(r => `<div class="rv-row"><span>${r[0]}</span><span>${esc(r[1])}</span></div>`).join('');
     const photos = (Array.isArray(p.portfolio_photos) ? p.portfolio_photos : []).filter(Boolean);
     body.innerHTML = `
@@ -1551,7 +1551,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const companyIds = [...new Set(offers.map(o => o.company_id))];
     const { data: companies } = await supabaseClient
       .from('profiles')
-      .select('id, company_name, phone, career_years, completed_count, certifications, equipment, intro, specialties, service_area')
+      .select('id, company_name, phone, career_years, certifications, equipment, intro, specialties, service_area')
       .in('id', companyIds);
     const ratingMap = await fetchRatingMap(companyIds);
     const companyMap = {};
@@ -1571,7 +1571,7 @@ document.addEventListener('DOMContentLoaded', () => {
           ${isSelected ? '<span style="font-size:11px; font-weight:700; color:#fff; background:#ff6a3d; padding:3px 10px; border-radius:999px;">선택됨</span>' : ''}
         </div>
         <div style="font-size:12.5px; margin-top:3px;">${ratingHtml(ratingMap[o.company_id])}</div>
-        <div style="font-size:12px; color:#6c6f76; margin-top:2px;">완료 ${c.completed_count || 0}건 · 경력 ${c.career_years || '-'}년${c.service_area ? ' · ' + esc(c.service_area) : ''}</div>
+        <div style="font-size:12px; color:#6c6f76; margin-top:2px;">경력 ${c.career_years || '-'}년${c.service_area ? ' · ' + esc(c.service_area) : ''}</div>
         ${c.intro ? `<div style="font-size:12.5px; color:#23262b; margin-top:6px;">${esc(c.intro)}</div>` : ''}
         ${(Array.isArray(c.specialties) && c.specialties.length) ? `<div class="rv-tags" style="margin-top:8px;">${specialtyTags(c.specialties)}</div>` : ''}
         ${(c.equipment || c.certifications) ? `<div style="font-size:12px; color:#6c6f76; margin-top:4px;">${c.equipment ? '🛠 ' + c.equipment : ''}${(c.equipment && c.certifications) ? ' · ' : ''}${c.certifications ? '📜 ' + c.certifications : ''}</div>` : ''}
