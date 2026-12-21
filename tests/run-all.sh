@@ -18,3 +18,6 @@ bash tests/db/hotfix_package.sh
 echo
 echo "### 5) 화면 코드의 profiles 조회 컬럼 = 운영 DB 24개 컬럼"
 node --test tests/browser/profiles-columns.test.mjs
+echo
+echo "### 6) 운영 백업 스크립트 (덤프·건수·사진·복원 검증, 로컬 가짜 서버)"
+bash tests/db/backup_script.sh
