@@ -7,7 +7,7 @@ PGBIN="${PGBIN:-$(ls -d /usr/lib/postgresql/*/bin | sort -V | tail -1)}"
 WORK="$(mktemp -d)"; chmod 755 "$WORK"
 RUN_AS=(); if [ "$(id -u)" = "0" ]; then chown postgres "$WORK"; RUN_AS=(runuser -u postgres --); fi
 PORT=55434; SPORT=55480
-cleanup() { kill "${SRV:-0}" 2>/dev/null || true; "${RUN_AS[@]}" "$PGBIN/pg_ctl" -D "$WORK/data" stop -m fast >/dev/null 2>&1 || true; rm -rf "$WORK"; }
+cleanup() { [ -n "${SRV:-}" ] && kill "$SRV" 2>/dev/null || true; "${RUN_AS[@]}" "$PGBIN/pg_ctl" -D "$WORK/data" stop -m fast >/dev/null 2>&1 || true; rm -rf "$WORK"; }
 trap cleanup EXIT
 "${RUN_AS[@]}" "$PGBIN/initdb" -D "$WORK/data" -U postgres -A trust >/dev/null
 "${RUN_AS[@]}" "$PGBIN/pg_ctl" -D "$WORK/data" -o "-p $PORT -k $WORK -c listen_addresses=localhost" -l "$WORK/log" start >/dev/null
@@ -27,7 +27,10 @@ insert into public.profiles (id, phone, user_type, intro, is_admin) values
   ('00000000-0000-0000-0000-000000000001', '011', 'company', 'tab	포함', false);
 insert into storage.buckets values ('work-photos', true), ('portfolio-photos', true);
 insert into storage.objects (bucket_id, name, metadata) values
-  ('work-photos', 'u1/사진 1.jpg', '{"size": 11}'), ('portfolio-photos', 'c1/a.png', '{"size": 5}');
+  ('work-photos', 'u1/사진 1.jpg', '{"size": 11, "eTag": "\"5eb63bbbe01eeed093cb22bb8f5acdc3\""}'),
+  ('portfolio-photos', 'c1/a.png', '{"size": 5, "eTag": "\"827ccb0eea8a706c4c34a16891f84e7b\""}');
+create table public.timeline (id serial primary key, at timestamptz default now(), amount numeric(12,2), memo jsonb);
+insert into public.timeline (amount, memo) values (1234.5, '{"k": "v"}'), (null, null);
 SQL
 # 가짜 Storage: 인증 헤더가 맞을 때만 파일 제공
 mkdir -p "$WORK/files/work-photos/u1" "$WORK/files/portfolio-photos/c1"
@@ -42,33 +45,81 @@ class H(http.server.BaseHTTPRequestHandler):
         p = urllib.parse.unquote(self.path)
         f = os.path.join(root, p[len(pre):]) if p.startswith(pre) else ''
         if not f or not os.path.isfile(f): self.send_response(404); self.end_headers(); return
-        b = open(f, 'rb').read(); self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
+        b = open(f, 'rb').read()
+        if os.path.exists(os.path.join(root, '.tamper')) and f.endswith('a.png'): b = b'12346'   # 크기는 같고 내용만 다름
+        self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)
     def log_message(self, *a): pass
 http.server.HTTPServer(('127.0.0.1', port), H).serve_forever()
 PY
 python3 -I "$WORK/srv.py" "$WORK/files" "$SPORT" & SRV=$!
 sleep 1
-OUTDIR="$WORK/out"
-SUPABASE_DB_URL="$URL" SUPABASE_PROJECT_URL="http://127.0.0.1:$SPORT" SUPABASE_SERVICE_KEY="test-service-key" \
-  BACKUP_DIR="$OUTDIR" MIN_PG_DUMP=16 bash "$ROOT/deploy/backup/backup.sh" > "$WORK/run.log" 2>&1 || { cat "$WORK/run.log"; exit 1; }
-check() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (기대 $3, 실제 $2)"; cat "$WORK/run.log"; exit 1; fi; }
-check "백업 스크립트 검증 통과" "$(grep -c '결과: 백업 검증 통과' "$OUTDIR/backup-summary.txt")" "1"
-check "Storage 파일 2/2" "$(grep -c 'Storage 파일: 2 / 2' "$OUTDIR/backup-summary.txt")" "1"
-check "요약에 개인정보(전화·소개) 없음" "$(grep -cE '010|줄바꿈|사진 1' "$OUTDIR/backup-summary.txt" || true)" "0"
-check "비밀값이 백업 폴더에 저장되지 않음" "$(grep -rl 'test-service-key' "$OUTDIR" | wc -l)" "0"
+run_backup() {  # $1=출력 폴더, $2=PATH 앞에 붙일 폴더(없으면 빈 문자열), 나머지=추가 환경변수
+  local out="$1" pre="$2"; shift 2
+  env "$@" PATH="${pre:+$pre:}$PATH" SUPABASE_DB_URL="$URL" SUPABASE_PROJECT_URL="http://127.0.0.1:$SPORT" \
+    SUPABASE_SERVICE_KEY="test-service-key" BACKUP_DIR="$out" MIN_PG_DUMP=16 \
+    bash "$ROOT/deploy/backup/backup.sh" > "$out.log" 2>&1
+}
+check() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (기대 $3, 실제 $2)"; cat "$WORK"/*.log 2>/dev/null | tail -40; exit 1; fi; }
+
+# Windows 흉내: psql·pg_restore 출력의 모든 줄 끝에 CR 을 붙이는 대체 프로그램
+mkdir -p "$WORK/crlf"
+for b in psql pg_restore; do
+  real=$(command -v $b)
+  printf '#!/usr/bin/env bash\n"%s" "$@" | sed "s/\\$/\\r/"\nexit ${PIPESTATUS[0]}\n' "$real" > "$WORK/crlf/$b"
+  chmod +x "$WORK/crlf/$b"
+done
+check "CR 대체 프로그램 동작 확인" "$(PATH="$WORK/crlf:$PATH" psql "$URL" -X -t -A -c 'select 1' | od -c | head -1 | grep -c '\\r')" "1"
+
+for mode in linux windows-crlf; do
+  OUTDIR="$WORK/out-$mode"; pre=""; [ "$mode" = windows-crlf ] && pre="$WORK/crlf"
+  run_backup "$OUTDIR" "$pre" || { cat "$OUTDIR.log"; exit 1; }
+  S="$OUTDIR/backup-summary.txt"
+  check "[$mode] 백업 검증 통과" "$(grep -c '결과: 백업 검증 통과' "$S")" "1"
+  check "[$mode] 표마다 건수·내용 해시 일치 (실패 0)" "$(grep -c '실패' "$S" || true)" "0"
+  check "[$mode] 표 검증 줄 수 = 대상 표 수" "$(grep -c '내용 해시 일치' "$S")" "$(wc -l < "$OUTDIR/live-counts.txt" | tr -d ' ')"
+  check "[$mode] 건수 기록에 CR 없음" "$(grep -c $'\r' "$OUTDIR/live-counts.txt" || true)" "0"
+  check "[$mode] Storage 2/2 (크기·MD5)" "$(grep -c 'Storage 파일: 2 / 2 개 검증 통과 (크기 일치 2, MD5 대조 2)' "$S")" "1"
+  check "[$mode] 요약에 개인정보(전화·소개·파일명) 없음" "$(grep -cE '줄바꿈|tab|사진 1|u1/|kakao' "$S" || true)" "0"
+  check "[$mode] 비밀값이 백업 폴더에 저장되지 않음" "$(grep -rl 'test-service-key' "$OUTDIR" | wc -l | tr -d ' ')" "0"
+  check "[$mode] 체크섬 파일 검증" "$(cd "$OUTDIR" && sha256sum -c SHA256SUMS >/dev/null 2>&1 && echo ok)" "ok"
+done
+OUTDIR="$WORK/out-linux"
 check "사진 파일 내용 일치" "$(cat "$OUTDIR/storage/work-photos/u1/사진 1.jpg")" "hello world"
-# 복구 가능성: 새 DB 에 역할만 만들고 덤프 복원 → 건수 비교
-P -c "create database restore_test" >/dev/null
-RURL="postgresql://postgres@localhost:$PORT/restore_test"
-pg_restore -d "$RURL" --no-owner "$OUTDIR"/db-*.dump 2> "$WORK/restore.err" || true
-while IFS='|' read -r t c; do
-  check "복원 후 $t 건수" "$(psql "$RURL" -X -t -A -c "select count(*) from $t")" "$c"
-done < "$OUTDIR/live-counts.txt"
-check "복원 후 줄바꿈 포함 데이터 보존" "$(psql "$RURL" -X -t -A -c "select intro from public.profiles where is_admin")" "$(printf '줄바꿈\n포함 소개')"
-# 잘못된 키면 실패로 끝나야 함(검증 실패 시 운영 적용 중단)
+# ---------- 복구 가능성: 덤프를 새 DB 에 복원해 표마다 건수·내용 비교 ----------
+for mode in linux windows-crlf; do
+  db="restore_${mode//-/_}"
+  psql "$URL" -X -q -c "create database $db" >/dev/null
+  RURL="postgresql://postgres@localhost:$PORT/$db"
+  pg_restore -d "$RURL" --no-owner "$WORK/out-$mode"/db-*.dump 2> "$WORK/restore-$mode.err" || true
+  while IFS='|' read -r t c; do
+    check "[$mode] 복원 후 $t 건수" "$(psql "$RURL" -X -t -A -c "select count(*) from $t")" "$c"
+    check "[$mode] 복원 후 $t 내용 = 원본" \
+      "$(psql "$RURL" -X -q -c "\\copy $t to stdout" | sort | sha256sum)" "$(psql "$URL" -X -q -c "\\copy $t to stdout" | sort | sha256sum)"
+  done < "$WORK/out-$mode/live-counts.txt"
+done
+check "복원 후 줄바꿈 포함 데이터 보존" "$(psql "postgresql://postgres@localhost:$PORT/restore_linux" -X -t -A -c "select intro from public.profiles where is_admin")" "$(printf '줄바꿈\n포함 소개')"
+
+# ---------- 실패를 제대로 잡는지 (검증 조건 완화 여부 확인) ----------
 set +e
-SUPABASE_DB_URL="$URL" SUPABASE_PROJECT_URL="http://127.0.0.1:$SPORT" SUPABASE_SERVICE_KEY="wrong" \
-  BACKUP_DIR="$WORK/out2" MIN_PG_DUMP=16 bash "$ROOT/deploy/backup/backup.sh" > "$WORK/run2.log" 2>&1; rc=$?
+env PATH="$PATH" SUPABASE_DB_URL="$URL" SUPABASE_PROJECT_URL="http://127.0.0.1:$SPORT" SUPABASE_SERVICE_KEY="wrong" \
+  BACKUP_DIR="$WORK/neg-key2" MIN_PG_DUMP=16 bash "$ROOT/deploy/backup/backup.sh" > "$WORK/neg-key2.log" 2>&1; rc=$?
+check "잘못된 키 → 실패(종료 코드 2)" "$rc" "2"
+touch "$WORK/files/.tamper"; run_backup "$WORK/neg-tamper" ""; rc=$?; rm -f "$WORK/files/.tamper"
+check "크기는 같고 내용이 다른 사진 → MD5 불일치로 실패" "$rc|$(grep -c 'MD5 불일치' "$WORK/neg-tamper/backup-summary.txt")" "2|1"
+# 덤프에서 데이터 한 줄이 빠지거나 바뀌는 경우 (pg_restore 출력 변조로 재현)
+mkdir -p "$WORK/drop" "$WORK/alter"
+real=$(command -v pg_restore)
+printf '#!/usr/bin/env bash\nif [[ "$*" == *"--table=profiles"* ]]; then "%s" "$@" | awk '"'"'/^COPY /{print;getline;next}{print}'"'"'; else "%s" "$@"; fi\n' "$real" "$real" > "$WORK/drop/pg_restore"
+printf '#!/usr/bin/env bash\nif [[ "$*" == *"--table=timeline"* ]]; then "%s" "$@" | sed "s/1234.50/1234.51/"; else "%s" "$@"; fi\n' "$real" "$real" > "$WORK/alter/pg_restore"
+chmod +x "$WORK/drop/pg_restore" "$WORK/alter/pg_restore"
+run_backup "$WORK/neg-drop" "$WORK/drop"; rc=$?
+check "덤프에서 행 하나 누락 → 건수 불일치로 실패" "$rc|$(grep -c '실패 public.profiles: 건수' "$WORK/neg-drop/backup-summary.txt")" "2|1"
+run_backup "$WORK/neg-alter" "$WORK/alter"; rc=$?
+check "건수는 같고 값 하나만 다름 → 내용 해시 불일치로 실패" "$rc|$(grep -c '실패 public.timeline: 건수는' "$WORK/neg-alter/backup-summary.txt")" "2|1"
+# 기존 백업 폴더 보존
+before=$(cd "$WORK/out-linux" && sha256sum -c SHA256SUMS >/dev/null 2>&1 && ls -R | sha256sum)
+run_backup "$WORK/out-linux" ""; rc=$?
+after=$(cd "$WORK/out-linux" && sha256sum -c SHA256SUMS >/dev/null 2>&1 && ls -R | sha256sum)
+check "기존 백업 폴더 지정 시 중단하고 내용 보존" "$rc|$([ "$before" = "$after" ] && echo same)" "1|same"
 set -e
-check "잘못된 키 → 검증 실패(종료 코드 2)" "$rc" "2"
 echo "백업 스크립트 검증 통과"

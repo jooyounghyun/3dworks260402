@@ -10,7 +10,7 @@
 ## 준비 (처음 한 번)
 | 운영체제 | 설치 |
 |---|---|
-| Windows | 1) [Git for Windows](https://git-scm.com/download/win) 설치 (Git Bash 포함) 2) [PostgreSQL 17 설치 프로그램](https://www.enterprisedb.com/downloads/postgres-postgresql-downloads)에서 **Command Line Tools만** 선택해 설치 3) Git Bash에서 `export PATH="/c/Program Files/PostgreSQL/17/bin:$PATH"` |
+| Windows | MSYS2 **UCRT64**(PostgreSQL 패키지 포함)도 된다. 또는 1) [Git for Windows](https://git-scm.com/download/win) 설치 (Git Bash 포함) 2) [PostgreSQL 17 설치 프로그램](https://www.enterprisedb.com/downloads/postgres-postgresql-downloads)에서 **Command Line Tools만** 선택해 설치 3) Git Bash에서 `export PATH="/c/Program Files/PostgreSQL/17/bin:$PATH"` |
 | Mac | `brew install libpq` 후 `export PATH="$(brew --prefix libpq)/bin:$PATH"` |
 
 `pg_dump --version` 실행 결과가 17 이상이면 된다. 버전 오류가 나면 Supabase DB 버전과 같거나 더 높은 버전을 설치한다.
@@ -26,13 +26,32 @@
 3. 질문이 나오면 연결 문자열, 프로젝트 주소, service_role 키를 붙여넣는다. 비밀값은 화면에 보이지 않는다.
 4. 마지막 줄에 **`결과: 백업 검증 통과`**가 나와야 한다.
 
-## 스크립트가 확인하는 것
-- DB 덤프 1개 파일: public, auth(회원 로그인), storage 스키마의 구조와 데이터
-- 운영 DB 건수와 덤프 안 건수가 표마다 같은지
-- Storage 사진을 모두 내려받았는지, 파일 크기가 같은지
-- 모든 파일의 SHA-256 체크섬(`SHA256SUMS`)
+## 스크립트가 확인하는 것 (하나라도 어긋나면 실패)
+1. 덤프 목차에 표마다 데이터 항목이 있는지 확인한다.
+2. 표마다 운영 DB 건수와 덤프 건수가 같은지 확인한다.
+3. 표마다 운영 DB 데이터 전체의 **SHA-256 해시**가 덤프 데이터의 해시와 같은지 확인한다. 값 하나만 달라도 실패한다.
+4. 사진마다 받은 파일 크기가 Storage에 기록된 크기와 같은지 확인하고, 한 번에 올린 파일은 **MD5**도 Storage 기록(eTag)과 같은지 확인한다.
+5. 모든 파일의 SHA-256 체크섬을 `SHA256SUMS`에 남긴다.
 
-하나라도 어긋나면 `백업 검증 실패 — 운영 적용 중단`이 나온다. 이때는 핫픽스를 적용하지 않는다.
+실패하면 `백업 검증 실패 — 운영 적용 중단`이 나온다. 이때는 핫픽스를 적용하지 않는다. 백업하는 동안 회원 가입처럼 데이터가 바뀌어도 불일치가 날 수 있다. 그런 경우에는 이용자가 적은 시간에 다시 실행한다.
+
+### Windows 실행 결과 수정 (2026-12-21)
+Windows용 psql과 pg_restore는 줄 끝에 CR(`\r`)을 붙여 출력한다. 첫 버전은 이 CR 때문에 아래 문제가 생겼다.
+- 표 이름과 건수 출력 순서가 깨졌다.
+- 덤프 검증이 모두 실패했다.
+- 사진 크기 비교가 모두 실패했다(예: `11\r`과 `11`).
+
+지금 버전은 모든 출력에서 CR을 제거한다. 검증도 완화하지 않고 오히려 강화했다. 건수 비교에 내용 해시 비교를 더했고, 사진은 크기 비교에 MD5 대조를 더했다. 이 수정은 다음과 같이 시험했다.
+- Windows 출력 방식(CRLF)을 흉내 낸 환경과 Linux 환경 모두에서 통과했다.
+- 아래 경우를 모두 실패로 잡는지 확인했다.
+  - 덤프에서 행 하나가 빠진 경우
+  - 값 하나만 바뀐 경우
+  - 크기는 같고 내용만 다른 사진
+  - 잘못된 키
+
+### 기존 백업 폴더
+- 스크립트는 날짜·시간이 붙은 **새 폴더**를 만든다. 이미 내용이 있는 폴더를 지정하면 아무것도 건드리지 않고 중단한다.
+- 첫 실행에서 만든 폴더는 **검증되지 않은 백업**이다. 지우지 말고 이름에 `-검증실패`를 붙여 따로 보관한다. 새 실행에서 검증을 통과한 백업을 기준으로 삼는다.
 
 ## 끝난 뒤
 1. 만들어진 `3dworks-backup-날짜` 폴더 전체를 암호화 압축한다(예: 7-Zip AES-256). 압축 파일을 PC와 외장 저장장치, 두 곳에 보관한다.
