@@ -1,0 +1,14 @@
+--- a/admin.html
++++ b/admin.html
+@@ -514,7 +514,10 @@
+       btn.addEventListener('click', async () => {
+         const id = btn.dataset.saveFounding;
+         const checkbox = listEl.querySelector(`input[data-founding-id="${id}"]`);
+-        const { error } = await supabaseClient.from('profiles').update({ founding_member: checkbox.checked }).eq('id', id);
++        // 관리자 필드는 관리자 전용 RPC 로만 변경 (일반 update 는 DB 에서 차단됨, 변경 내역은 감사 로그에 기록)
++        const { error } = await supabaseClient.rpc('admin_update_profile_flags', {
++          p_target_id: id, p_founding_member: checkbox.checked
++        });
+         if (error) { alert('저장 실패: ' + error.message); return; }
+         alert('저장되었습니다.');
+       });

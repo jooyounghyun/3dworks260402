@@ -21,15 +21,16 @@ pretty() { sed -u -E 's/^psql:[^ ]+ (NOTICE|ERROR):  /\1 /'; }
 "${PSQL[@]}" -f "$HERE/00_baseline_supabase_stub.sql"
 echo "== 수정 전 상태 확인 (취약점 재현) =="
 "${PSQL[@]}" -f "$HERE/05_before_fix_vulnerable.sql" 2>&1 | pretty
-for m in "$ROOT"/supabase/migrations/*.sql; do
+MIGS=( "$ROOT"/supabase/migrations/${MIGRATION_GLOB:-*}.sql )
+for m in "${MIGS[@]}"; do
   echo "== 마이그레이션 적용: $(basename "$m")"; PGOPTIONS="-c client_min_messages=warning" "${PSQL[@]}" -f "$m"
 done
 echo "== 같은 마이그레이션 재적용(멱등성) =="
-for m in "$ROOT"/supabase/migrations/*.sql; do PGOPTIONS="-c client_min_messages=warning" "${PSQL[@]}" -f "$m"; done
-for t in "$HERE"/[1-2]*.sql; do
+for m in "${MIGS[@]}"; do PGOPTIONS="-c client_min_messages=warning" "${PSQL[@]}" -f "$m"; done
+for t in "$HERE"/${TEST_GLOB:-[1-2]*}.sql; do
   echo "== 테스트: $(basename "$t")"; "${PSQL[@]}" -f "$t" 2>&1 | pretty
 done
-if [ -x "$HERE/30_concurrency.sh" ]; then
+if [ -z "${TEST_GLOB:-}" ] && [ -x "$HERE/30_concurrency.sh" ]; then
   echo "== 테스트: 30_concurrency.sh"; PSQL_CMD="${PSQL[*]}" "$HERE/30_concurrency.sh"
 fi
 echo "모든 DB 테스트 통과"

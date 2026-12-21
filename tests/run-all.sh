@@ -12,3 +12,6 @@ node --experimental-strip-types --test tests/functions/portone.test.ts
 echo
 echo "### 3) 화면 회귀 테스트 (가입·마이페이지·결제·견적·관리자)"
 node --test tests/browser/regression.test.mjs
+echo
+echo "### 4) 관리자 권한 핫픽스 운영 적용 패키지 (사전점검→적용→사후점검→롤백→재적용)"
+bash tests/db/hotfix_package.sh
