@@ -6,7 +6,7 @@
 // 환경변수
 //   PORTONE_API_SECRET       PortOne API Secret (V2)
 //   PORTONE_WEBHOOK_SECRET   PortOne 콘솔 > 웹훅 설정의 시크릿 (whsec_...)
-//   PORTONE_STORE_ID         (선택)
+//   PORTONE_STORE_ID         (필수, 없으면 차단)
 //   SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY
 // 배포 시 JWT 검증을 끈다:  supabase functions deploy portone-webhook --no-verify-jwt
 //   (supabase/config.toml 에도 verify_jwt = false 로 적어둠)
@@ -21,7 +21,8 @@ Deno.serve(async (req) => {
   const webhookSecret = Deno.env.get("PORTONE_WEBHOOK_SECRET");
   const supabaseUrl = Deno.env.get("SUPABASE_URL");
   const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-  if (!apiSecret || !webhookSecret || !supabaseUrl || !serviceKey) {
+  const storeId = Deno.env.get("PORTONE_STORE_ID");
+  if (!storeId || !apiSecret || !webhookSecret || !supabaseUrl || !serviceKey) {
     console.error("portone-webhook: 환경변수 누락");
     return new Response("server not configured", { status: 500 });
   }
@@ -46,7 +47,7 @@ Deno.serve(async (req) => {
     const result = await syncPayment(paymentId, {
       getPayment: (id) => getPortOnePayment(id, apiSecret),
       rpc: (fn, args) => admin.rpc(fn, args),
-      expectedStoreId: Deno.env.get("PORTONE_STORE_ID") ?? undefined,
+      expectedStoreId: storeId,
     });
     console.log("portone-webhook", paymentId, result);
     return new Response(JSON.stringify({ result }), { status: 200, headers: { "Content-Type": "application/json" } });

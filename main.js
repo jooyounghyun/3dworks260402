@@ -297,21 +297,32 @@ document.addEventListener('DOMContentLoaded', () => {
     try {
       const photoUrls = await uploadPhotos(photoInputEl, user.id, requestType);
       const { fields, selections } = collectModalData(modal);
-      const { error } = await supabaseClient.from('work_requests').insert({
+      const { data: inserted, error } = await supabaseClient.from('work_requests').insert({
         user_id: user.id,
         request_type: requestType,
         payload: { fields, selections },
         photo_urls: photoUrls
-      });
+      }).select('id').single();
       if (error) throw error;
-      alert('요청이 정상적으로 접수되었습니다. 담당자가 확인 후 연락드릴게요.');
+      // 인력 요청: 단가표 기준 모집 조건을 서버가 확정(1인 1일 인건비는 서버 계산값만 사용)
+      let postingNote = '';
+      if (requestType === 'manpower' && inserted && window.buildManpowerPostingArgs) {
+        const { data: posting, error: postErr } = await supabaseClient.rpc('upsert_manpower_posting',
+          Object.assign({ p_request_id: inserted.id }, window.buildManpowerPostingArgs()));
+        if (postErr && postErr.code !== 'PGRST202') {
+          alert('요청은 접수됐지만 모집 조건 확정에 실패했습니다. 고객센터로 문의해주세요.\n' + (postErr.message || ''));
+        } else if (posting) {
+          postingNote = '\n확정된 인건비 합계: ' + Number(posting.labor_total).toLocaleString('ko-KR') + '원 (' + posting.total_workers + '명 · ' + posting.work_days + '일, 사업자 수수료 별도)';
+        }
+      }
+      alert('요청이 정상적으로 접수되었습니다. 담당자가 확인 후 연락드릴게요.' + postingNote);
       closeAllModals();
       modal.querySelectorAll('input, textarea').forEach(el => { if (el.type !== 'hidden') el.value = ''; });
       if (photoInputEl && photoInputEl._resetStoredFiles) photoInputEl._resetStoredFiles();
       modal.querySelectorAll('.type-btn.selected').forEach(b => b.classList.remove('selected'));
       if (requestType === 'manpower' && window.resetManpowerForm) window.resetManpowerForm();
 
-      // 관련 업체/구직자한테 새 의뢰 알림 (실패해도 요청 접수 자체엔 영향 없도록 별도 처리)
+      // 관련 업체/작업자한테 새 의뢰 알림 (실패해도 요청 접수 자체엔 영향 없도록 별도 처리)
       supabaseClient.functions.invoke('notify-new-request', { body: { requestType } })
         .catch(err => console.error('알림 발송 실패:', err));
     } catch (err) {
@@ -639,7 +650,7 @@ document.addEventListener('DOMContentLoaded', () => {
       let typeKo = '';
       if (type === 'user') typeKo = '사용자';
       else if (type === 'company') typeKo = '업체';
-      else if (type === 'worker') typeKo = '일용구직자';
+      else if (type === 'worker') typeKo = '작업자';
 
       const socialChoice = document.getElementById('socialChoice');
       const selectedTypeDisplay = document.getElementById('selectedTypeDisplay');
@@ -744,7 +755,7 @@ document.addEventListener('DOMContentLoaded', () => {
     };
   }
 
-  // 일용구직자 공종 선택 리스트 렌더링
+  // 작업자 공종 선택 리스트 렌더링
   function renderWorkerTypeSelection() {
     if (!workerTypeSelection) return;
     workerTypeSelection.innerHTML = '';
@@ -785,7 +796,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // 일용구직자 단계에서 계정 설정 단계로
+  // 작업자 단계에서 계정 설정 단계로
   const nextToFinalStepFromWorkerBtn = document.getElementById('nextToFinalStepFromWorkerBtn');
   if (nextToFinalStepFromWorkerBtn) {
     nextToFinalStepFromWorkerBtn.onclick = () => {
@@ -990,6 +1001,13 @@ document.addEventListener('DOMContentLoaded', () => {
         recheckBtn.style.cssText = 'padding:6px 12px; font-size:12px; border-radius:6px; border:1px solid #ff6a3d; background:#ffffff; color:#ff6a3d; cursor:pointer; flex-shrink:0;';
         recheckBtn.onclick = () => recheckPayments(r.id);
         actions.appendChild(recheckBtn);
+      } else if (r.status === 'matched') {
+        const refundBtn = document.createElement('button');
+        refundBtn.type = 'button';
+        refundBtn.innerText = '환불 요청';
+        refundBtn.style.cssText = 'padding:6px 12px; font-size:12px; border-radius:6px; border:1px solid #6c6f76; background:#ffffff; color:#23262b; cursor:pointer; flex-shrink:0;';
+        refundBtn.onclick = () => requestRefundFlow(r.id);
+        actions.appendChild(refundBtn);
       } else if (r.status === 'completed') {
         const reviewBtn = document.createElement('button');
         reviewBtn.type = 'button';
@@ -1002,6 +1020,32 @@ document.addEventListener('DOMContentLoaded', () => {
       item.appendChild(actions);
       historyBox.appendChild(item);
     });
+  }
+
+  // 환불 요청: 전액/부분. 관리자 검토 후 처리되며, 이 화면은 요청만 남긴다(PG 취소는 서버가 함).
+  async function requestRefundFlow(requestId) {
+    const { data: pays, error } = await supabaseClient.from('payments')
+      .select('payment_id, status, paid_amount, refunded_amount, pay_method')
+      .eq('request_id', requestId).in('status', ['paid', 'partially_refunded']).order('created_at', { ascending: false }).limit(1);
+    if (error || !pays || !pays.length) { alert('환불할 수 있는 결제가 없습니다. 고객센터로 문의해주세요.'); return; }
+    const pay = pays[0];
+    const max = Math.max(0, (pay.paid_amount || 0) - (pay.refunded_amount || 0));
+    if (max <= 0) { alert('이미 전액 환불된 결제입니다.'); return; }
+    const amountRaw = window.prompt(`환불 요청 금액을 입력하세요 (최대 ${formatWon(max)}, 숫자만)`, String(max));
+    if (amountRaw === null) return;
+    if (!/^[0-9][0-9,]*$/.test(amountRaw.trim())) { alert('금액은 숫자로만 입력해주세요.'); return; }
+    const amount = parseInt(amountRaw.replace(/,/g, ''), 10);
+    if (!(amount >= 1 && amount <= max)) { alert(`환불 금액은 1원 이상 ${formatWon(max)} 이하로 입력해주세요.`); return; }
+    const reason = window.prompt('환불 사유를 입력해주세요', '');
+    if (reason === null) return;
+    if (reason.trim().length < 2) { alert('환불 사유를 입력해주세요.'); return; }
+    const { error: rErr } = await supabaseClient.rpc('request_refund', { p_payment_id: pay.payment_id, p_amount: amount, p_reason: reason.trim() });
+    if (rErr) {
+      alert(rErr.code === 'PGRST202' ? '온라인 환불 요청은 아직 준비 중입니다. 고객센터로 문의해주세요.' : '환불 요청에 실패했습니다: ' + rErr.message);
+      return;
+    }
+    alert('환불 요청이 접수되었습니다. 관리자가 확인한 뒤 처리 결과를 알려드립니다.'
+      + (pay.pay_method === 'VIRTUAL_ACCOUNT' ? '\n가상계좌 결제는 환불받을 계좌 확인이 필요해 고객센터에서 따로 연락드립니다. 계좌번호를 채팅에 남기지 마세요.' : ''));
   }
 
   // 사진 확대보기
@@ -1063,7 +1107,24 @@ document.addEventListener('DOMContentLoaded', () => {
     return `${Math.floor(hours / 24)}일 전`;
   }
 
-  // --- 새 의뢰 둘러보기 (업체/구직자) ---
+  // 인력 모집 공고(서버가 확정한 조건). 서버에 공고 기능이 없으면 null → 예전 화면 그대로
+  async function loadManpowerPostings(ids) {
+    if (!ids || !ids.length) return {};
+    const { data, error } = await supabaseClient.from('manpower_postings')
+      .select('request_id, version, items, work_days, time_slot, start_time, end_time, work_hours').in('request_id', ids);
+    if (error) return null;
+    const m = {};
+    (data || []).forEach(p => { m[p.request_id] = p; });
+    return m;
+  }
+  function postingRowsHtml(p) {
+    const row = (k, v) => `<div style="display:flex; justify-content:space-between; padding:5px 0; border-bottom:1px solid #f0ece2; font-size:12px;"><span style="color:#6c6f76;">${k}</span><span style="color:#23262b; text-align:right; max-width:65%;">${v}</span></div>`;
+    const time = p.start_time ? `${String(p.start_time).slice(0, 5)}~${String(p.end_time).slice(0, 5)}` : '시작 시각 추후 확정';
+    return row('근무 조건', `${esc(p.time_slot)} · ${time} · ${Number(p.work_hours)}시간 · ${p.work_days}일`)
+      + p.items.map(i => row('모집 작업', `${esc(i.name)} × ${i.count}명 · 1일 인건비 ${formatWon(i.labor_wage)} (고정)`)).join('');
+  }
+
+  // --- 새 의뢰 둘러보기 (업체/작업자) ---
   async function renderMyPageBrowseList(userId, myProfile) {
     const box = document.getElementById('myPageBrowseList');
     if (!box) return;
@@ -1082,6 +1143,7 @@ document.addEventListener('DOMContentLoaded', () => {
       query = query.eq('request_type', 'manpower');
     }
     const { data: requests } = await query;
+    const postingMap = await loadManpowerPostings((requests || []).filter(r => r.request_type === 'manpower').map(r => r.id));
 
     const { data: myOffers } = await supabaseClient.from('offers').select('request_id').eq('company_id', userId);
     const appliedIds = new Set((myOffers || []).map(o => o.request_id));
@@ -1107,9 +1169,12 @@ document.addEventListener('DOMContentLoaded', () => {
         .map(([k, v]) => `<div style="display:flex; justify-content:space-between; padding:5px 0; border-bottom:1px solid #f0ece2; font-size:12px;"><span style="color:#6c6f76;">${FIELD_LABEL_MAP[k] || k}</span><span style="color:#23262b; text-align:right; max-width:65%;">${v}</span></div>`)
         .join('');
       let itemsRows = '';
-      try {
+      const posting = (r.request_type === 'manpower' && postingMap) ? postingMap[r.id] : null;
+      const mpNoPosting = r.request_type === 'manpower' && postingMap && !posting;
+      if (posting) itemsRows = postingRowsHtml(posting);
+      else try {
         const its = JSON.parse(fields.manpowerItemsJson || '[]');
-        itemsRows = its.map(i => `<div style="display:flex; justify-content:space-between; padding:5px 0; border-bottom:1px solid #f0ece2; font-size:12px;"><span style="color:#6c6f76;">요청 인력</span><span style="color:#23262b; text-align:right; max-width:65%;">${i.name} × ${i.count}명 · ${i.labor_wage != null ? `1일 인건비 ${Number(i.labor_wage).toLocaleString()}원 (수수료 10% 차감 후 ${Number(i.worker_wage).toLocaleString()}원)` : `1인 ${Number(i.worker_wage != null ? i.worker_wage : i.unit_wage).toLocaleString()}원`}</span></div>`).join('');
+        itemsRows = its.map(i => `<div style="display:flex; justify-content:space-between; padding:5px 0; border-bottom:1px solid #f0ece2; font-size:12px;"><span style="color:#6c6f76;">요청 인력</span><span style="color:#23262b; text-align:right; max-width:65%;">${i.name} × ${i.count}명 · ${i.labor_wage != null ? `1일 인건비 ${Number(i.labor_wage).toLocaleString()}원` : `1인 ${Number(i.worker_wage != null ? i.worker_wage : i.unit_wage).toLocaleString()}원`}</span></div>`).join('');
       } catch (e) { /* 이전 형식의 요청은 무시 */ }
       const selectionRows = Object.entries(selections)
         .map(([k, v]) => `<div style="display:flex; justify-content:space-between; padding:5px 0; border-bottom:1px solid #f0ece2; font-size:12px;"><span style="color:#6c6f76;">${SELECTION_LABEL_MAP[k] || k}</span><span style="color:#23262b; text-align:right; max-width:65%;">${(v || []).join(', ')}</span></div>`)
@@ -1135,19 +1200,25 @@ document.addEventListener('DOMContentLoaded', () => {
           <div class="browse-photos-${r.id}" style="display:grid; grid-template-columns:repeat(4, 1fr); gap:6px; margin-top:10px;"></div>
         </div>
         <div class="offer-form-${r.id}" style="display:none; margin-top:12px; padding-top:12px; border-top:1px dashed #ddd6c5;">
+          ${posting ? `
+          <div class="mp-fixed-note" style="font-size:12px; color:#1d3557; background:#eef3f8; padding:8px 10px; border-radius:8px; margin-bottom:8px;">공고에 적힌 금액·조건 그대로 지원합니다. 금액은 입력하지 않으며, 결제와 정산도 이 공고 금액으로 계산됩니다. 일정·조건은 채팅으로 확인하세요.</div>
+          ${posting.items.length > 1 ? `<div class="input-group"><select id="offerItem-${r.id}">${posting.items.map(i => `<option value="${esc(i.key)}">${esc(i.name)} · 1일 ${formatWon(i.labor_wage)}</option>`).join('')}</select></div>` : ''}
           <div class="input-group">
-            <input type="text" inputmode="numeric" id="offerPrice-${r.id}" placeholder="${r.request_type === 'manpower' ? '1일 인건비 (원, 숫자만 · 예: 150000)' : '공사 계약 금액 (원, 숫자만 · 예: 850000)'}">
+            <textarea id="offerNote-${r.id}" rows="2" placeholder="일정·조건 관련 메모 (금액 협상 없음)"></textarea>
+          </div>` : `
+          <div class="input-group">
+            <input type="text" inputmode="numeric" id="offerPrice-${r.id}" placeholder="공사 계약 금액 (원, 숫자만 · 예: 850000)">
           </div>
           <div class="input-group">
             <input type="text" id="offerDate-${r.id}" placeholder="작업 가능일 (예: 이번 주 목요일)">
           </div>
           <div class="input-group">
             <textarea id="offerNote-${r.id}" rows="2" placeholder="고객에게 남길 메모"></textarea>
-          </div>
-          <button type="button" data-submit-offer="${r.id}" class="btn btn-primary login-submit" style="margin-top:5px;">지원 제출하기</button>
+          </div>`}
+          <button type="button" data-submit-offer="${r.id}" data-mp="${posting ? '1' : ''}" class="btn btn-primary login-submit" style="margin-top:5px;">지원 제출하기</button>
         </div>
-        <button type="button" data-toggle-offer="${r.id}" style="width:100%; margin-top:12px; padding:11px; border-radius:8px; border:none; background:${alreadyApplied ? '#e2e8f0' : 'var(--hazard)'}; color:${alreadyApplied ? '#334155' : '#fff'}; font-weight:700; font-size:13px; cursor:pointer;" ${alreadyApplied ? 'disabled' : ''}>
-          ${alreadyApplied ? '지원 완료' : '지원하기'}
+        <button type="button" data-toggle-offer="${r.id}" style="width:100%; margin-top:12px; padding:11px; border-radius:8px; border:none; background:${(alreadyApplied || mpNoPosting) ? '#e2e8f0' : 'var(--hazard)'}; color:${(alreadyApplied || mpNoPosting) ? '#334155' : '#fff'}; font-weight:700; font-size:13px; cursor:pointer;" ${(alreadyApplied || mpNoPosting) ? 'disabled' : ''}>
+          ${alreadyApplied ? '지원 완료' : (mpNoPosting ? '모집 조건 확정 전' : '지원하기')}
         </button>
       `;
       box.appendChild(card);
@@ -1188,6 +1259,21 @@ document.addEventListener('DOMContentLoaded', () => {
     box.querySelectorAll('[data-submit-offer]').forEach(btn => {
       btn.addEventListener('click', async () => {
         const id = btn.dataset.submitOffer;
+        if (btn.dataset.mp === '1') {
+          // 인력: 금액 없이 공고 조건으로 지원 (서버가 금액 입력을 거부·무시)
+          const itemSel = document.getElementById('offerItem-' + id);
+          const noteEl = document.getElementById('offerNote-' + id);
+          btn.disabled = true;
+          const { error: mpErr } = await supabaseClient.from('offers').insert({
+            request_id: id, company_id: userId, note: noteEl ? noteEl.value : '', posting_item_key: itemSel ? itemSel.value : null
+          });
+          btn.disabled = false;
+          if (mpErr) { alert('지원 제출에 실패했습니다: ' + mpErr.message); return; }
+          alert('지원이 제출되었습니다. 의뢰인이 선택하면 알려드릴게요.');
+          renderMyPageBrowseList(userId, myProfile);
+          renderMyPageMyOffers(userId);
+          return;
+        }
         const priceRaw = document.getElementById('offerPrice-' + id).value.trim();
         const date = document.getElementById('offerDate-' + id).value;
         const note = document.getElementById('offerNote-' + id).value;
@@ -1216,7 +1302,7 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  // --- 내 지원 현황 (업체/구직자) ---
+  // --- 내 지원 현황 (업체/작업자) ---
   const OFFER_STATUS_LABELS = { pending: '응답 대기', selected: '선택됨', rejected: '선택 안 됨' };
 
   async function renderMyPageMyOffers(userId) {
@@ -1224,11 +1310,18 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!box) return;
     box.innerHTML = '<p style="font-size:13px; color:#6c6f76;">불러오는 중...</p>';
 
-    const { data: offers } = await supabaseClient
+    let { data: offers, error: offersErr } = await supabaseClient
       .from('offers')
-      .select('id, request_id, price, available_date, note, status, created_at')
+      .select('id, request_id, price, available_date, note, status, created_at, posting_item_key, posting_version')
       .eq('company_id', userId)
       .order('created_at', { ascending: false });
+    if (offersErr) {
+      ({ data: offers } = await supabaseClient
+        .from('offers')
+        .select('id, request_id, price, available_date, note, status, created_at')
+        .eq('company_id', userId)
+        .order('created_at', { ascending: false }));
+    }
 
     if (!offers || offers.length === 0) {
       box.innerHTML = '<p style="font-size:13px; color:#6c6f76;">아직 지원한 의뢰가 없습니다.</p>';
@@ -1246,10 +1339,13 @@ document.addEventListener('DOMContentLoaded', () => {
     (employers || []).forEach(e => employerMap[e.id] = e);
 
     const { data: myProfile } = await supabaseClient.from('profiles').select('phone, company_name, user_type').eq('id', userId).maybeSingle();
+    const myPostingMap = await loadManpowerPostings((requests || []).filter(r => r.request_type === 'manpower').map(r => r.id)) || {};
 
     box.innerHTML = '';
     offers.forEach(o => {
       const req = requestMap[o.request_id] || {};
+      const posting = myPostingMap[o.request_id];
+      const postedItem = posting ? (posting.items || []).find(i => i.key === o.posting_item_key) : null;
       const dateStr = new Date(o.created_at).toLocaleDateString('ko-KR');
       const card = document.createElement('div');
       card.style.cssText = 'border:1px solid #ddd6c5; border-radius:12px; padding:14px; margin-bottom:10px; background:#fff;';
@@ -1258,15 +1354,36 @@ document.addEventListener('DOMContentLoaded', () => {
           <div style="font-size:14px; font-weight:700; color:#23262b;">${REQUEST_TYPE_LABELS[req.request_type] || req.request_type || '-'}</div>
           <span style="font-size:11px; font-weight:700; color:${o.status === 'selected' ? '#fff' : '#6c6f76'}; background:${o.status === 'selected' ? '#ff6a3d' : '#f0ece2'}; padding:3px 9px; border-radius:999px;">${OFFER_STATUS_LABELS[o.status] || o.status}</span>
         </div>
-        <div style="font-size:12px; color:#6c6f76; margin-top:4px;">${dateStr} · 제시가 ${o.price || '-'} · 가능일 ${o.available_date || '-'}</div>
+        <div style="font-size:12px; color:#6c6f76; margin-top:4px;">${dateStr} · ${postedItem ? `공고 금액 1일 ${formatWon(postedItem.labor_wage)} (고정)` : `제시가 ${o.price || '-'} · 가능일 ${o.available_date || '-'}`}</div>
       `;
-      if (o.status === 'selected') {
+      if (posting && o.status === 'pending' && o.posting_version != null && o.posting_version < posting.version) {
+        const re = document.createElement('div');
+        re.style.cssText = 'margin-top:10px; padding:9px 10px; border-radius:8px; background:#fff4e5; font-size:12px; color:#8a4b00;';
+        re.innerHTML = '모집 조건이 바뀌었습니다. 바뀐 조건을 확인하고 동의해야 선택될 수 있어요.<br>' + postingRowsHtml(posting);
+        const reBtn = document.createElement('button');
+        reBtn.type = 'button';
+        reBtn.innerText = '바뀐 조건에 동의하기';
+        reBtn.style.cssText = 'width:100%; margin-top:8px; padding:9px; border-radius:8px; border:none; background:#ff6a3d; color:#fff; font-weight:700; font-size:12.5px; cursor:pointer;';
+        reBtn.onclick = async () => {
+          if (!window.confirm('바뀐 모집 조건으로 지원을 유지할까요?')) return;
+          const { error: reErr } = await supabaseClient.rpc('reconfirm_manpower_application', { p_offer_id: o.id });
+          if (reErr) { alert('동의 처리에 실패했습니다: ' + reErr.message); return; }
+          alert('바뀐 조건에 동의했습니다.');
+          renderMyPageMyOffers(userId);
+        };
+        re.appendChild(reBtn);
+        card.appendChild(re);
+      }
+      if (o.status === 'selected' || o.status === 'pending') {
+        // 선택 전에도 의뢰인과 일정·조건 확인 대화 가능 (참여자 확인은 서버)
         const chatBtn = document.createElement('button');
         chatBtn.type = 'button';
         chatBtn.innerText = '고객과 채팅하기';
         chatBtn.style.cssText = 'width:100%; margin-top:10px; padding:9px; border-radius:8px; border:1px solid #1d3557; background:#fff; color:#1d3557; font-weight:700; font-size:12.5px; cursor:pointer;';
         chatBtn.onclick = () => openChatModal(o.request_id, o.id, 'company', '고객과 채팅');
         card.appendChild(chatBtn);
+      }
+      if (o.status === 'selected') {
 
         if (req.request_type === 'manpower') {
           const employer = employerMap[req.user_id] || {};
@@ -1456,7 +1573,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const list = reviews || [];
     const avg = list.length ? list.reduce((a, r) => a + r.rating, 0) / list.length : 0;
     const title = document.getElementById('companyDetailTitle');
-    const name = p.company_name || (p.user_type === 'worker' ? '구직자' : '업체');
+    const name = p.company_name || (p.user_type === 'worker' ? '작업자' : '업체');
     if (title) title.innerText = name;
     const wt = Array.isArray(p.worker_types) ? p.worker_types.join(', ') : (p.worker_types || '');
     const rows = [
@@ -1485,7 +1602,7 @@ document.addEventListener('DOMContentLoaded', () => {
     body.querySelectorAll('[data-lightbox]').forEach(img => img.addEventListener('click', () => window.openLightbox(img.dataset.lightbox)));
   }
 
-  // 완료된 요청에서, 내가 선택했던 업체/구직자에게 평점·후기 남기기
+  // 완료된 요청에서, 내가 선택했던 업체/작업자에게 평점·후기 남기기
   async function openReviewModal(requestId) {
     const body = document.getElementById('reviewBody');
     if (!body) return;
@@ -1497,7 +1614,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const { data: profs } = await supabaseClient.from('profiles').select('id, company_name, phone, user_type').in('id', ids);
     const { data: mine } = await supabaseClient.from('reviews').select('reviewee_id, rating, comment').eq('request_id', requestId).eq('reviewer_id', myPageCurrentUserId);
     const doneMap = {}; (mine || []).forEach(r => { doneMap[r.reviewee_id] = r; });
-    const nameOf = {}; (profs || []).forEach(p => { nameOf[p.id] = p.company_name || (p.user_type === 'worker' ? '구직자' : '업체'); });
+    const nameOf = {}; (profs || []).forEach(p => { nameOf[p.id] = p.company_name || (p.user_type === 'worker' ? '작업자' : '업체'); });
 
     body.innerHTML = '';
     ids.forEach(cid => {
@@ -1550,11 +1667,19 @@ document.addEventListener('DOMContentLoaded', () => {
     const isOpen = reqRow && reqRow.status === 'pending';
     if (closeBtnWrap) closeBtnWrap.style.display = isOpen ? 'block' : 'none';
 
-    const { data: offers } = await supabaseClient
+    let { data: offers, error: offersErr } = await supabaseClient
       .from('offers')
-      .select('id, price, available_date, note, status, company_id')
+      .select('id, price, available_date, note, status, company_id, posting_item_key, posting_version')
       .eq('request_id', requestId)
       .order('created_at', { ascending: false });
+    if (offersErr) {
+      ({ data: offers } = await supabaseClient
+        .from('offers')
+        .select('id, price, available_date, note, status, company_id')
+        .eq('request_id', requestId)
+        .order('created_at', { ascending: false }));
+    }
+    const ownPosting = ((await loadManpowerPostings([requestId])) || {})[requestId];
 
     if (!offers || offers.length === 0) {
       box.innerHTML = '<p style="font-size:13px; color:#6c6f76;">아직 받은 제안이 없습니다.</p>';
@@ -1590,11 +1715,19 @@ document.addEventListener('DOMContentLoaded', () => {
         ${(c.equipment || c.certifications) ? `<div style="font-size:12px; color:#6c6f76; margin-top:4px;">${c.equipment ? '🛠 ' + c.equipment : ''}${(c.equipment && c.certifications) ? ' · ' : ''}${c.certifications ? '📜 ' + c.certifications : ''}</div>` : ''}
         ${o.note ? `<div style="font-size:12.5px; color:#23262b; margin-top:8px; background:#f0ece2; padding:8px 10px; border-radius:8px;">${o.note}</div>` : ''}
         <div style="display:flex; justify-content:space-between; align-items:flex-end; margin-top:12px; padding-top:10px; border-top:1px solid #ddd6c5;">
-          <div>
+          ${(() => {
+            const it = ownPosting ? (ownPosting.items || []).find(i => i.key === o.posting_item_key) : null;
+            if (it) return `<div>
+            <div style="font-size:11px; color:#6c6f76;">공고 금액 (고정) · ${esc(it.name)}</div>
+            <div style="font-size:18px; font-weight:700; color:#1d3557;">1일 ${formatWon(it.labor_wage)}</div>
+          </div>
+          <div style="font-size:12px; color:${o.posting_version < ownPosting.version ? '#c2410c' : '#6c6f76'};">${o.posting_version < ownPosting.version ? '바뀐 조건 동의 대기' : '현재 조건 동의'}</div>`;
+            return `<div>
             <div style="font-size:11px; color:#6c6f76;">제시 견적</div>
             <div style="font-size:18px; font-weight:700; color:#1d3557;">${o.price || '-'}</div>
           </div>
-          <div style="font-size:12px; color:#6c6f76;">가능일: ${o.available_date || '-'}</div>
+          <div style="font-size:12px; color:#6c6f76;">가능일: ${o.available_date || '-'}</div>`;
+          })()}
         </div>
         <div style="display:flex; gap:8px; margin-top:12px;">
           <button type="button" data-company-detail="${o.company_id}" style="flex:1; padding:10px; border-radius:8px; border:1px solid #6c6f76; background:#fff; color:#23262b; font-weight:700; font-size:12.5px; cursor:pointer;">상세 정보</button>
@@ -1698,9 +1831,38 @@ document.addEventListener('DOMContentLoaded', () => {
       alert('결제가 완료되어 매칭이 확정되었습니다.');
       return true;
     }
+    if (result === 'issued' || result === 'already_issued') {
+      forgetPendingPayment(paymentId);
+      alert((res && res.message) || '가상계좌가 발급되었습니다. 입금이 확인되면 매칭이 확정됩니다.');
+      return false;
+    }
     if (result === 'failed' || result === 'not_found') forgetPendingPayment(paymentId);
     alert((res && res.message) || '결제가 아직 확인되지 않았습니다. 잠시 후 "결제 확인" 버튼을 눌러주세요.');
     return false;
+  }
+
+  const PAY_METHOD_LABELS = { CARD: '카드', TRANSFER: '실시간 계좌이체', VIRTUAL_ACCOUNT: '가상계좌(무통장 입금)' };
+  // 결제수단 고르기: 하나뿐이면 바로 사용
+  function choosePayMethod(methods) {
+    const list = (methods || []).filter(m => PAY_METHOD_LABELS[m]);
+    if (list.length <= 1) return Promise.resolve(list[0] || 'CARD');
+    return new Promise(resolve => {
+      const wrap = document.createElement('div');
+      wrap.id = 'payMethodChooser';
+      wrap.style.cssText = 'position:fixed; inset:0; background:rgba(0,0,0,.45); display:flex; align-items:center; justify-content:center; z-index:9999;';
+      wrap.innerHTML = `<div style="background:#fff; border-radius:14px; padding:18px; width:min(320px, 90vw);">
+        <div style="font-weight:700; margin-bottom:10px;">결제수단 선택</div>
+        ${list.map(m => `<button type="button" data-pay-method="${m}" style="display:block; width:100%; margin-bottom:8px; padding:11px; border-radius:8px; border:1px solid #1d3557; background:#fff; color:#1d3557; font-weight:700; cursor:pointer;">${PAY_METHOD_LABELS[m]}</button>`).join('')}
+        <button type="button" data-pay-method="" style="display:block; width:100%; padding:9px; border:none; background:none; color:#6c6f76; cursor:pointer;">취소</button>
+      </div>`;
+      wrap.addEventListener('click', (e) => {
+        const b = e.target.closest('[data-pay-method]');
+        if (!b && e.target !== wrap) return;
+        wrap.remove();
+        resolve(b ? (b.dataset.payMethod || null) : null);
+      });
+      document.body.appendChild(wrap);
+    });
   }
 
   async function startPayment(requestId) {
@@ -1708,14 +1870,23 @@ document.addEventListener('DOMContentLoaded', () => {
       alert('결제 모듈을 불러오지 못했습니다. 잠시 후 다시 시도해주세요.');
       return;
     }
-    // 1) 서버가 금액을 계산하고 paymentId 를 발급
-    const { data: intentRows, error: intentErr } = await supabaseClient.rpc('create_payment_intent', { p_request_id: requestId });
+    // 0) 결제수단: 서버 설정에 허용된 수단만 보여줌 (서버가 다시 검증)
+    let payCfg = { methods: ['CARD'], virtual_account_valid_hours: 24 };
+    const { data: cfgData, error: cfgErr } = await supabaseClient.rpc('payment_public_config');
+    const serverCfg = !cfgErr && cfgData && Array.isArray(cfgData.methods) && cfgData.methods.length > 0;
+    if (serverCfg) payCfg = cfgData;
+    const payMethod = await choosePayMethod(payCfg.methods);
+    if (!payMethod) return;
+    // 1) 서버가 금액을 계산하고 paymentId 를 발급 (결제수단 기능이 없는 서버면 예전 방식: 카드)
+    const intentArgs = serverCfg ? { p_request_id: requestId, p_pay_method: payMethod } : { p_request_id: requestId };
+    const { data: intentRows, error: intentErr } = await supabaseClient.rpc('create_payment_intent', intentArgs);
     const intent = Array.isArray(intentRows) ? intentRows[0] : intentRows;
     if (intentErr || !intent || !intent.payment_id) {
       alert('결제를 시작할 수 없습니다.\n' + ((intentErr && intentErr.message) || ''));
       return;
     }
-    if (!window.confirm(describePaymentBreakdown(intent) + '\n\n결제를 진행할까요?')) return;
+    if (!window.confirm(describePaymentBreakdown(intent) + '\n결제수단: ' + (PAY_METHOD_LABELS[payMethod] || payMethod)
+      + (payMethod === 'VIRTUAL_ACCOUNT' ? '\n가상계좌는 발급 후 입금이 확인되어야 매칭이 확정됩니다.' : '') + '\n\n결제를 진행할까요?')) return;
 
     // 2) 모바일 리디렉트 대비 기록 (없어져도 서버·웹훅으로 확정되므로 보조 수단)
     rememberPendingPayment({ requestId, paymentId: intent.payment_id });
@@ -1727,7 +1898,8 @@ document.addEventListener('DOMContentLoaded', () => {
       orderName: intent.order_name,
       totalAmount: intent.amount,
       currency: 'CURRENCY_KRW',
-      payMethod: 'CARD',
+      payMethod,
+      ...(payMethod === 'VIRTUAL_ACCOUNT' ? { virtualAccount: { accountExpiry: { validHours: Number(payCfg.virtual_account_valid_hours) || 24 } } } : {}),
       redirectUrl: window.location.origin + window.location.pathname
     });
 
@@ -1746,7 +1918,7 @@ document.addEventListener('DOMContentLoaded', () => {
   async function recheckPayments(requestId) {
     const { data: rows, error } = await supabaseClient
       .from('payments').select('payment_id, status').eq('request_id', requestId)
-      .in('status', ['ready', 'failed']).order('created_at', { ascending: false }).limit(5);
+      .in('status', ['ready', 'failed', 'virtual_account_issued', 'expired']).order('created_at', { ascending: false }).limit(5);
     if (error) { alert('결제 기록을 불러오지 못했습니다.'); return; }
     if (!rows || !rows.length) { alert('확인할 결제가 없습니다. "결제하기"로 결제를 진행해주세요.'); return; }
     for (const row of rows) {
@@ -1919,6 +2091,8 @@ document.addEventListener('DOMContentLoaded', () => {
       .eq('request_id', currentChatRequestId);
     query = currentChatOfferId ? query.eq('offer_id', currentChatOfferId) : query.is('offer_id', null);
     const { data: msgs } = await query.order('created_at', { ascending: true });
+    // 읽음 표시 (서버 기능이 없으면 조용히 무시)
+    supabaseClient.rpc('mark_chat_read', { p_request: currentChatRequestId, p_offer: currentChatOfferId }).then(() => {}, () => {});
     const box = document.getElementById('chatMessages');
     if (!box) return;
     box.innerHTML = '';
@@ -1939,13 +2113,21 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!text || !currentChatRequestId) return;
     const { data: { session } } = await supabaseClient.auth.getSession();
     if (!session) return;
-    const { error } = await supabaseClient.from('messages').insert({
+    // 보낸 사람·역할은 서버가 다시 정함. client_msg_id 로 재전송 시 중복 저장 방지.
+    const row = {
       request_id: currentChatRequestId,
       offer_id: currentChatOfferId,
       sender_id: session.user.id,
       sender_role: currentChatSenderRole,
-      content: text
-    });
+      content: text,
+      client_msg_id: (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2)
+    };
+    let { error } = await supabaseClient.from('messages').insert(row);
+    if (error && error.code === '23505') error = null; // 같은 메시지가 이미 저장됨
+    if (error && error.code === 'PGRST204') { // 서버에 새 열이 아직 없음 → 예전 방식
+      delete row.client_msg_id;
+      ({ error } = await supabaseClient.from('messages').insert(row));
+    }
     if (error) { alert('메시지 전송에 실패했습니다: ' + error.message); return; }
     input.value = '';
     loadChatMessages();
@@ -2024,7 +2206,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     myPageCurrentUserId = session.user.id;
 
-    const typeLabel = { user: '일반 사용자', company: '업체', worker: '일용구직자' }[profile.user_type] || '일반 사용자';
+    const typeLabel = { user: '일반 사용자', company: '업체', worker: '작업자' }[profile.user_type] || '일반 사용자';
     const socialName = getSocialName(session.user);
     const displayName = profile.company_name || socialName || profile.phone || '회원';
 
@@ -2055,6 +2237,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const notifySection = document.getElementById('myPageNotifySection');
     if (notifySection) notifySection.classList.toggle('hidden', !isProvider);
     if (isProvider && window.__checkNotifyStatus) window.__checkNotifyStatus();
+    if (isProvider) loadNotifyRegions(profile);
 
     const convertBtnByType = { user: 'convertToUserBtn', company: 'convertToCompanyBtn', worker: 'convertToWorkerBtn' };
     Object.entries(convertBtnByType).forEach(([type, btnId]) => {
@@ -2247,7 +2430,7 @@ document.addEventListener('DOMContentLoaded', () => {
     };
   }
 
-  // 일반 사용자 → 업체/일용구직자 회원 유형 전환
+  // 일반 사용자 → 업체/작업자 회원 유형 전환
   async function startTypeConversion(newType) {
     // 예전에 이미 입력해둔 정보(사업자정보/공종)가 남아있으면, 다시 안 물어보고 바로 전환
     if (myPageCurrentUserId) {
@@ -2275,7 +2458,7 @@ document.addEventListener('DOMContentLoaded', () => {
           .update({ user_type: 'worker' })
           .eq('id', myPageCurrentUserId);
         if (error) { alert('전환 중 문제가 발생했습니다: ' + error.message); return; }
-        alert('일용구직자 회원으로 전환되었습니다. (이전에 등록하신 공종을 그대로 사용해요)');
+        alert('작업자 회원으로 전환되었습니다. (이전에 등록하신 공종을 그대로 사용해요)');
         await openMyPageModal();
         showMyPageView('Info');
         return;
@@ -2325,7 +2508,7 @@ document.addEventListener('DOMContentLoaded', () => {
     };
   }
 
-  // --- 새 의뢰 알림 설정 (업체/구직자) ---
+  // --- 새 의뢰 알림 설정 (업체/작업자) ---
   function updateNotifyStatusLabel(isEnabled) {
     const label = document.getElementById('notifyStatusLabel');
     if (!label) return;
@@ -2406,6 +2589,11 @@ document.addEventListener('DOMContentLoaded', () => {
             OneSignal.User.addTag('manpower', '1');
           }
 
+          // 서버가 회원 ID로 대상 기기를 찾도록 연결 (기기 등록)
+          try { if (OneSignal.login) await OneSignal.login(session.user.id); } catch (e) { /* 무시 */ }
+          const regionChecks = document.getElementById('notifyRegionChecks');
+          if (regionChecks && regionChecks.querySelector('input:checked')) await saveNotifyPreferences(true);
+
           if (window.__checkNotifyStatus) window.__checkNotifyStatus();
           alert('알림 설정이 완료되었습니다. 등록하신 분야의 새 의뢰가 올라오면 알려드릴게요.');
         } catch (err) {
@@ -2413,6 +2601,53 @@ document.addEventListener('DOMContentLoaded', () => {
           alert('알림 설정 중 문제가 발생했습니다: ' + (err.message || err));
         }
       });
+    };
+  }
+
+  // 알림 받을 지역·분야 (서버가 이 설정으로 받을 사람을 정함). 서버에 기능이 없으면 숨김.
+  const NOTIFY_REGIONS = ['전국','서울','부산','대구','인천','광주','대전','울산','세종','경기','강원','충북','충남','전북','전남','경북','경남','제주'];
+  const NOTIFY_COMPANY_TRADES = ['demolition','waste','restoration','electric','pipe','other'];
+  // 작업자: 가입 때 고른 작업 유형 → 단가표 직종(중분류)으로 변환. 고른 적 없는 직종은 넣지 않음.
+  function workerTradesOf(workerTypes) {
+    const out = new Set();
+    Object.values(MANPOWER_HIERARCHY).forEach(mids => Object.entries(mids).forEach(([mid, items]) => {
+      if ((workerTypes || []).some(t => Object.prototype.hasOwnProperty.call(items, t))) out.add(mid);
+    }));
+    return Array.from(out);
+  }
+  let notifyProfileCache = null;
+  async function loadNotifyRegions(profile) {
+    const box = document.getElementById('notifyRegionBox');
+    const checks = document.getElementById('notifyRegionChecks');
+    if (!box || !checks) return;
+    const { data: { session } } = await supabaseClient.auth.getSession();
+    if (!session) return;
+    const { data: pref, error } = await supabaseClient.from('notification_preferences').select('regions, trades, new_request_push').eq('user_id', session.user.id).maybeSingle();
+    if (error) { box.classList.add('hidden'); return; }
+    notifyProfileCache = profile;
+    const chosen = new Set((pref && pref.regions) || []);
+    checks.innerHTML = NOTIFY_REGIONS.map(r => `<label style="display:flex; gap:3px; align-items:center;"><input type="checkbox" value="${r}" ${chosen.has(r) ? 'checked' : ''}>${r}</label>`).join('');
+    box.classList.remove('hidden');
+  }
+  async function saveNotifyPreferences(push) {
+    const checks = document.getElementById('notifyRegionChecks');
+    const regions = checks ? Array.from(checks.querySelectorAll('input:checked')).map(i => i.value) : [];
+    const { data: { session } } = await supabaseClient.auth.getSession();
+    if (!session) return { error: { message: '로그인이 필요합니다.' } };
+    const { data: prof } = await supabaseClient.from('profiles').select('user_type, specialties, worker_types').eq('id', session.user.id).maybeSingle();
+    const p = prof || notifyProfileCache || {};
+    const trades = p.user_type === 'worker' ? workerTradesOf(p.worker_types)
+      : (p.specialties || []).filter(t => NOTIFY_COMPANY_TRADES.includes(t));
+    return supabaseClient.rpc('set_notification_preferences', { p_new_request_push: push, p_regions: regions, p_trades: trades });
+  }
+  const saveNotifyRegionBtn = document.getElementById('saveNotifyRegionBtn');
+  if (saveNotifyRegionBtn) {
+    saveNotifyRegionBtn.onclick = async () => {
+      const checks = document.getElementById('notifyRegionChecks');
+      if (!checks || !checks.querySelector('input:checked')) { alert('알림 받을 지역을 하나 이상 선택해주세요.'); return; }
+      const { error } = await saveNotifyPreferences(true);
+      if (error) { alert('저장에 실패했습니다: ' + error.message); return; }
+      alert('알림 받을 지역을 저장했습니다.');
     };
   }
 
@@ -2425,6 +2660,8 @@ document.addEventListener('DOMContentLoaded', () => {
           if (OneSignal.User.PushSubscription && OneSignal.User.PushSubscription.optOut) {
             await OneSignal.User.PushSubscription.optOut();
           }
+          const regionBox = document.getElementById('notifyRegionBox');
+          if (regionBox && !regionBox.classList.contains('hidden')) await saveNotifyPreferences(false);
           if (window.__checkNotifyStatus) window.__checkNotifyStatus();
           alert('알림을 껐습니다. 더 이상 새 의뢰 알림이 오지 않아요.');
         } catch (err) {
@@ -2505,10 +2742,10 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   // 수수료 정책 (대표 확정 2026-12-16, 서버 fee_policies 'manpower' v1-2026-12-16 과 같은 값)
   //  - 사업자 수수료: 작업자 1인 1일 10,000원 (반일도 동일)
-  //  - 작업자 수수료: 실제 인건비의 10% (원 미만 버림)
+  //  - 작업자 수수료 10%: 고정 인건비 수정 지시(2026-12-25)에 따라 잠금(미적용). 서버 설정 manpower_worker_fee_enabled=false.
   // 여기 금액은 화면 안내용 "예상" 금액이며, 실제 결제·정산 금액은 서버(create_payment_intent)가 정책 버전으로 계산한다.
   const MP_BUSINESS_FEE_PER_WORKER_DAY = 10000;
-  const MP_WORKER_FEE_RATE = 0.10;
+  const MP_WORKER_FEE_RATE = 0; // 잠금 해제는 대표 승인 후 서버 설정으로만
   // 1인 1일 인건비 (시간대 반영). 개인장비지참 장비비는 근무시간과 상관없이 줄이지 않는다.
   function mpLabor(base, name) {
     const fee = (name && name.indexOf('개인장비지참') >= 0) ? MP_EQUIP_FEE : 0;
@@ -2516,7 +2753,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
   // 사업자(의뢰인)가 내는 1인 1일 금액 = 인건비 + 사업자 수수료
   function mpPrice(base, name) { return mpLabor(base, name) + MP_BUSINESS_FEE_PER_WORKER_DAY; }
-  // 작업자가 받는 1인 1일 예상 금액 = 인건비 − 인건비의 10%
+  // 작업자가 받는 1인 1일 예상 금액 = 공고 인건비 (작업자 수수료 잠금 중)
   function mpWorkerPay(base, name) {
     const labor = mpLabor(base, name);
     return labor - Math.floor(labor * MP_WORKER_FEE_RATE);
@@ -2644,6 +2881,16 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
   const updateManpowerSummary = mpUpdateSummary;
+  // 서버(upsert_manpower_posting)에 보낼 모집 조건. 금액은 보내지 않는다(서버가 단가표로 계산).
+  window.buildManpowerPostingArgs = function () {
+    return {
+      p_time_slot: mpState.slot,
+      p_start_time: (mpStartEl && mpStartEl.value) || null,
+      p_end_time: (mpEndEl && mpEndEl.value) || null,
+      p_work_days: parseInt((document.getElementById('manpowerWorkDays') || {}).value, 10) || 1,
+      p_items: mpState.items.map(i => ({ key: i.group + '/' + i.trade + '/' + i.name, count: i.count }))
+    };
+  };
 
   function mpRenderAll() {
     mpRenderSlots(); mpRenderCats(); mpRenderTrades(); mpRenderDetails(); mpRenderSelected(); mpUpdateSummary();

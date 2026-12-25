@@ -110,3 +110,17 @@ create policy offers_update on public.offers for update to authenticated using (
 -- 관리자 화면에서 다른 회원의 founding_member 를 바꾸던 기존 경로(수정 전 상태)를 재현
 create policy profiles_admin_update on public.profiles for update to authenticated
   using (public.is_admin());
+
+-- 운영 messages 테이블(컬럼은 운영과 같게). 운영 정책 이름·내용을 몰라서 "누구나 읽고 쓰기" 정책이 있다고 가정
+create table public.messages (
+  id uuid primary key default gen_random_uuid(),
+  request_id uuid not null references public.work_requests(id),
+  offer_id uuid references public.offers(id),
+  sender_id uuid not null,
+  sender_role text not null,
+  content text,
+  created_at timestamptz not null default now()
+);
+alter table public.messages enable row level security;
+create policy messages_legacy_open on public.messages for all to authenticated using (true) with check (true);
+grant select, insert, update, delete on public.messages to authenticated;

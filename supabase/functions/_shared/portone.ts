@@ -15,7 +15,23 @@ export interface PortOnePayment {
   currency?: string;
   amount?: { total?: number; cancelled?: number };
   failure?: { reason?: string; pgMessage?: string };
+  // 결제수단: PaymentMethodCard | PaymentMethodTransfer | PaymentMethodVirtualAccount ...
+  method?: { type?: string; expiredAt?: string; bank?: string };
+  // 채널: type 이 TEST / LIVE
+  channel?: { type?: string; pgProvider?: string };
 }
+
+/** PortOne 결제수단 타입 → 우리 결제수단 코드. 모르는 수단은 UNKNOWN(매칭하지 않음). */
+export function methodCode(p: PortOnePayment): string {
+  switch (p.method?.type) {
+    case "PaymentMethodCard": return "CARD";
+    case "PaymentMethodTransfer": return "TRANSFER";
+    case "PaymentMethodVirtualAccount": return "VIRTUAL_ACCOUNT";
+    default: return "UNKNOWN";
+  }
+}
+
+export class ConfigError extends Error {}
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
@@ -64,12 +80,15 @@ export type SyncResult =
   | "cancelled"
   | "refunded"
   | "already_refunded"
-  | "partially_refunded";
+  | "partially_refunded"
+  | "issued"
+  | "already_issued";
 
 export interface SyncDeps {
   getPayment: (paymentId: string) => Promise<PortOnePayment | null>;
   rpc: RpcLike;
-  expectedStoreId?: string;
+  /** 필수. 비어 있으면 검증하지 않고 차단(ConfigError). */
+  expectedStoreId: string | undefined;
 }
 
 const PAYMENT_ID_RE = /^pay-[0-9a-f]{32}$/;
@@ -84,12 +103,15 @@ export function isValidPaymentId(v: unknown): v is string {
  * 금액 비교와 매칭 확정은 DB 함수 confirm_payment_match 가 한 트랜잭션에서 처리한다.
  */
 export async function syncPayment(paymentId: string, deps: SyncDeps): Promise<SyncResult> {
+  if (!deps.expectedStoreId) throw new ConfigError("PORTONE_STORE_ID 설정 누락: 결제 확인을 진행하지 않습니다.");
   const payment = await deps.getPayment(paymentId);
   if (!payment) return "not_found";
 
-  if (deps.expectedStoreId && payment.storeId && payment.storeId !== deps.expectedStoreId) {
+  // 상점 ID 가 없거나 다르면 확정하지 않음
+  if (payment.storeId !== deps.expectedStoreId) {
     return "store_mismatch";
   }
+  const channelType = typeof payment.channel?.type === "string" ? payment.channel.type : "UNKNOWN";
 
   switch (payment.status) {
     case "PAID": {
@@ -100,8 +122,24 @@ export async function syncPayment(paymentId: string, deps: SyncDeps): Promise<Sy
         p_currency: payment.currency ?? null,
         p_pg_tx_id: payment.transactionId ?? null,
         p_portone_status: payment.status,
+        p_method: methodCode(payment),
+        p_channel_type: channelType,
       });
       if (error) throw new Error(`confirm_payment_match 실패: ${error.message}`);
+      return data as SyncResult;
+    }
+    case "VIRTUAL_ACCOUNT_ISSUED": {
+      // 가상계좌 발급은 결제가 아님: 입금 대기 상태와 기한만 기록
+      const total = payment.amount?.total;
+      const { data, error } = await deps.rpc("record_virtual_account_issued", {
+        p_payment_id: paymentId,
+        p_amount: typeof total === "number" && Number.isSafeInteger(total) ? total : null,
+        p_currency: payment.currency ?? null,
+        p_expires_at: payment.method?.expiredAt ?? null,
+        p_bank: methodCode(payment) === "VIRTUAL_ACCOUNT" ? (payment.method?.bank ?? null) : null,
+        p_channel_type: channelType,
+      });
+      if (error) throw new Error(`record_virtual_account_issued 실패: ${error.message}`);
       return data as SyncResult;
     }
     case "FAILED": {
@@ -127,7 +165,7 @@ export async function syncPayment(paymentId: string, deps: SyncDeps): Promise<Sy
       return data as SyncResult;
     }
     default:
-      // READY, PENDING, VIRTUAL_ACCOUNT_ISSUED 등은 확정하지 않음
+      // READY, PAY_PENDING 등은 확정하지 않음
       return "pending";
   }
 }

@@ -5,3 +5,11 @@ verify_jwt = true
 [functions.portone-webhook]
 # PortOne 서버가 호출하므로 Supabase JWT 검증을 끄고, 함수 안에서 웹훅 서명을 검증한다.
 verify_jwt = false
+
+[functions.refund-process]
+# 관리자 로그인 필요(함수 안에서 current_user_is_admin 으로 다시 확인)
+verify_jwt = true
+
+[functions.notify-dispatch]
+# 예약 실행(cron)이 비밀 헤더(x-dispatch-secret)로 호출. 브라우저에서 부르지 않음.
+verify_jwt = false

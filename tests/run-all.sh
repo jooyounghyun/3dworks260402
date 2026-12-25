@@ -7,8 +7,8 @@ cd "$(dirname "$0")/.."
 echo "### 1) DB 마이그레이션 테스트 (권한 차단·관리자 경로·회귀·서버 금액·원자적 확정)"
 bash tests/db/run.sh
 echo
-echo "### 2) Edge Function 로직 테스트 (PortOne 조회·검증·웹훅 서명)"
-node --experimental-strip-types --test tests/functions/portone.test.ts
+echo "### 2) Edge Function 로직 테스트 (PortOne 조회·검증·웹훅 서명·가상계좌·환불·지급 잠금·가짜 OneSignal 발송)"
+node --experimental-strip-types --test tests/functions/portone.test.ts tests/functions/refund_payout.test.ts tests/functions/notify.test.ts
 echo
 echo "### 3) 화면 회귀 테스트 (가입·마이페이지·결제·견적·관리자)"
 node --test tests/browser/regression.test.mjs

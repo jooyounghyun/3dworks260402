@@ -16,7 +16,7 @@ insert into public.work_requests (id, user_id, request_type, payload, photo_urls
   (:R1, auth.uid(), 'demolition', '{"fields":{}}', '{}'),
   (:R2, auth.uid(), 'waste', '{"fields":{}}', '{}'),
   (:R3, auth.uid(), 'pipe', '{"fields":{}}', '{}'),
-  (:R4, auth.uid(), 'manpower', '{"fields":{}}', '{}');
+  (:R4, auth.uid(), 'electric', '{"fields":{}}', '{}');  -- 인력은 고정 인건비 방식이라 별도 테스트(40)
 select t.eq((select status from public.work_requests where id = :R1), 'pending', '[회귀] 의뢰 등록 성공(pending)');
 select t.expect_error($$insert into public.work_requests (user_id, request_type, status) values (auth.uid(), 'waste', 'matched')$$,
   '42501', '[차단] 의뢰를 처음부터 matched 로 등록');
@@ -186,12 +186,12 @@ begin;
 set local role authenticated;
 set local request.jwt.claim.sub = '00000000-0000-0000-0000-00000000000c';
 insert into intents select 'R4', payment_id, amount from public.create_payment_intent(:R4);
-select t.eq((select amount from intents where label = 'R4'), 180000, '[서버 금액] R4 인력 1명·1일 = 인건비 170,000 + 사업자 수수료 10,000');
+select t.eq((select amount from intents where label = 'R4'), 170000, '[서버 금액] R4 팀 공사 견적 170,000 (의뢰자 수수료 없음)');
 commit;
 update public.offers set status = 'selected' where request_id = :R4;   -- postgres(관리자 SQL) 로 선택 추가
 begin;
 set local role service_role;
-select t.eq(public.confirm_payment_match((select payment_id from intents where label='R4'), 180000, 'KRW', 'tx-r4', 'PAID'),
+select t.eq(public.confirm_payment_match((select payment_id from intents where label='R4'), 170000, 'KRW', 'tx-r4', 'PAID'),
   'needs_review', '[검증] 결제 준비 후 선택 견적이 바뀌면 needs_review (자동 확정 안 함)');
 select t.eq((select status from public.work_requests where id = :R4), 'payment_pending', '[검증] needs_review 시 의뢰 미확정');
 commit;

@@ -62,14 +62,23 @@ insert into public.work_requests (id, user_id, request_type, payload) values
   (:M3, auth.uid(), 'manpower', '{"fields":{"manpowerWorkDays":"0"}}'),
   (:T1, auth.uid(), 'demolition', '{"fields":{}}'),
   (:T2, auth.uid(), 'waste', '{"fields":{}}');
+-- 인력: 사업자가 단가표 기준으로 공고 등록(서버가 1인 1일 인건비 확정)
+select t.eq((public.upsert_manpower_posting(:M1, '종일', null, null, 3, '[{"key":"보통인력/일반인부/현장 청소정리 및 잡일","count":2}]') ->> 'labor_total')::int, 900000,
+  '[고정 인건비] M1 공고: 150,000 × 2명 × 3일 = 900,000');
+select t.eq((public.upsert_manpower_posting(:M2, '오전 반일', null, null, 1, '[{"key":"보통인력/일반인부/현장 청소정리 및 잡일","count":1}]') -> 'items' -> 0 ->> 'labor_wage')::int, 98000,
+  '[고정 인건비] M2 오전 반일: 150,000 × 65% = 97,500 → 1,000원 단위 반올림 98,000');
+select t.expect_error(format($$select public.upsert_manpower_posting(%L, '종일', null, null, 0, '[{"key":"보통인력/일반인부/현장 청소정리 및 잡일","count":1}]')$$, :M3),
+  '22023', '[고정 인건비] 작업 일수 0 공고 거부');
 commit;
 
 begin;
 set local role authenticated;
 set local request.jwt.claim.sub = '00000000-0000-0000-0000-000000000001';
 insert into public.offers (request_id, company_id, price, price_amount) values
-  (:M1, auth.uid(), '150,000원', 150000), (:M2, auth.uid(), '85,000원', 85000), (:M3, auth.uid(), '100,000원', 100000),
+  (:M1, auth.uid(), '150,000원', 150000), (:M2, auth.uid(), '85,000원', 85000),
   (:T1, auth.uid(), '3,000,000원', 3000000), (:T2, auth.uid(), '1,500,000원', 1500000);
+select t.ok((select bool_and(price_amount is null and price is null) from public.offers where request_id in (:M1, :M2)),
+  '[고정 인건비] 작업자가 보낸 금액은 서버가 버림(지원에는 금액 없음)');
 commit;
 begin;
 set local role authenticated;
@@ -80,25 +89,25 @@ commit;
 begin;
 set local role authenticated;
 set local request.jwt.claim.sub = '00000000-0000-0000-0000-00000000000c';
-update public.offers set status = 'selected' where request_id in (:M1, :M2, :M3, :T1, :T2);
-update public.work_requests set status = 'payment_pending' where id in (:M1, :M2, :M3, :T1, :T2);
+update public.offers set status = 'selected' where request_id in (:M1, :M2, :T1, :T2);
+update public.work_requests set status = 'payment_pending' where id in (:M1, :M2, :T1, :T2);
 
 -- ---------- 서버 금액 계산 ----------
 insert into it2 select 'M1', * from public.create_payment_intent(:M1);
-select t.eq((select amount from it2 where label='M1'), 900000,
-  '[개인 작업자] 결제액 = 인건비 (150,000+130,000)×3일 840,000 + 사업자 수수료 2명×3일×10,000 60,000 = 900,000');
+select t.eq((select amount from it2 where label='M1'), 960000,
+  '[개인 작업자] 결제액 = 공고 인건비 150,000×2명×3일 900,000 + 사업자 수수료 2명×3일×10,000 60,000 = 960,000');
 select t.eq((select (breakdown->>'business_fee')::int from it2 where label='M1'), 60000, '[개인 작업자] 사업자 수수료 60,000');
-select t.eq((select (breakdown->>'payee_fee_total')::int from it2 where label='M1'), 84000, '[개인 작업자] 작업자 수수료 합 84,000 (인건비의 10%)');
-select t.eq((select l->>'payout_amount' from it2, jsonb_array_elements(breakdown->'lines') l where label='M1' and l->>'unit_labor'='150000'), '405000',
-  '[개인 작업자] 작업자1 정산 = 450,000 − 45,000 = 405,000');
+select t.eq((select (breakdown->>'payee_fee_total')::int from it2 where label='M1'), 0, '[수수료 잠금] 작업자 수수료 10% 는 승인 전 실제 차감 0');
+select t.eq((select (breakdown->>'payee_fee_preview_total')::int from it2 where label='M1'), 90000, '[수수료 잠금] 승인 시 적용될 10% 미리보기 90,000 기록');
+select t.ok((select bool_and(l->>'payout_amount' = '450000') from it2, jsonb_array_elements(breakdown->'lines') l where label='M1'),
+  '[개인 작업자] 작업자별 정산 예정 = 공고 인건비 150,000 × 3일 = 450,000 (수수료 잠금)');
 select t.eq((select breakdown->>'policy_version' from it2 where label='M1'), 'v1-2026-12-16', '[정책 고정] 결제에 정책 버전 기록');
 insert into it2 select 'M1-again', * from public.create_payment_intent(:M1);
 select t.eq((select payment_id from it2 where label='M1-again'), (select payment_id from it2 where label='M1'),
   '[중복 방지] 30분 안에 다시 결제하기 → 같은 paymentId 재사용');
 select t.eq((select count(*) from public.payments where request_id = :M1), 1::bigint, '[중복 방지] 결제 준비 1건만 생성');
 insert into it2 select 'M2', * from public.create_payment_intent(:M2);
-select t.eq((select amount from it2 where label='M2'), 95000, '[개인 작업자] 반일도 사업자 수수료 동일: 85,000 + 10,000 = 95,000');
-select t.expect_error(format($$select * from public.create_payment_intent(%L)$$, :M3), '22023', '[개인 작업자] 작업 일수 0 거부');
+select t.eq((select amount from it2 where label='M2'), 108000, '[개인 작업자] 반일도 사업자 수수료 동일: 98,000 + 10,000 = 108,000');
 insert into it2 select 'T1', * from public.create_payment_intent(:T1);
 select t.eq((select amount from it2 where label='T1'), 3000000, '[팀 공사] 결제액 = 공사대금 전액 3,000,000 (의뢰자 수수료 없음)');
 select t.eq((select (breakdown->>'payee_fee_total')::int from it2 where label='T1'), 180000, '[팀 공사] 시공팀 수수료 6% = 180,000');
@@ -113,13 +122,13 @@ select t.eq((select fp.version from public.payments p join public.fee_policies f
 -- ---------- 결제 확정 → 정산 예정 ----------
 begin;
 set local role service_role;
-select t.eq(public.confirm_payment_match((select payment_id from it2 where label='M1'), 900000, 'KRW', 'tx-m1', 'PAID'), 'matched', '[확정] M1 매칭 확정');
+select t.eq(public.confirm_payment_match((select payment_id from it2 where label='M1'), 960000, 'KRW', 'tx-m1', 'PAID'), 'matched', '[확정] M1 매칭 확정');
 select t.eq(public.confirm_payment_match((select payment_id from it2 where label='T1'), 3000000, 'KRW', 'tx-t1', 'PAID'), 'matched', '[확정] T1 매칭 확정');
 select t.eq(public.confirm_payment_match((select payment_id from it2 where label='T2'), 1500000, 'KRW', 'tx-t2', 'PAID'), 'matched', '[확정] T2 매칭 확정');
-select t.eq(public.confirm_payment_match((select payment_id from it2 where label='M1'), 900000, 'KRW', 'tx-m1', 'PAID'), 'already_paid', '[멱등] 재확정해도');
+select t.eq(public.confirm_payment_match((select payment_id from it2 where label='M1'), 960000, 'KRW', 'tx-m1', 'PAID'), 'already_paid', '[멱등] 재확정해도');
 commit;
 select t.eq((select count(*) from public.settlements where request_id = :M1 and status = 'scheduled'), 2::bigint, '[정산] M1 작업자 2명 정산 예정(scheduled) 생성, 재확정해도 중복 없음');
-select t.eq((select sum(payout_amount) from public.settlements where request_id = :M1), 756000::bigint, '[정산] M1 지급 예정 합 756,000 = 840,000 − 84,000');
+select t.eq((select sum(payout_amount) from public.settlements where request_id = :M1), 900000::bigint, '[정산] M1 지급 예정 합 900,000 (작업자 수수료 잠금)');
 select t.eq((select payout_amount from public.settlements where request_id = :T1), 2820000, '[정산] T1 시공팀 지급 예정 2,820,000');
 
 begin;

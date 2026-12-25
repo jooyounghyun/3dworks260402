@@ -47,6 +47,18 @@
   .status-cancelled { background:#fde2e2; color:#b42318; }
   .empty-msg { font-size:13px; color: var(--ink-muted); padding:20px 0; text-align:center; }
   .gate-msg { padding:60px 20px; text-align:center; font-size:14px; color: var(--ink-muted); }
+  .ops-filters { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:12px; }
+  .ops-filters input, .ops-filters select { padding:6px 8px; border:1px solid var(--border); border-radius:6px; font-size:12px; background:#fff; }
+  .ops-kpis { display:grid; grid-template-columns:repeat(auto-fill, minmax(150px, 1fr)); gap:8px; margin-bottom:14px; }
+  .ops-kpi { border:1px solid var(--border); border-radius:10px; padding:10px 12px; background:#fff; cursor:pointer; text-align:left; font:inherit; }
+  .ops-kpi .k { font-size:11px; color:var(--ink-muted); }
+  .ops-kpi .v { font-size:18px; font-weight:700; color:var(--ink); margin-top:3px; }
+  .ops-kpi .v.off { font-size:13px; color:#9a6b00; }
+  .ops-kpi.warn .v { color:#c2410c; }
+  .ops-section { margin-top:16px; }
+  .ops-section h3 { font-size:13px; margin:0 0 8px; }
+  .ops-row { border:1px solid var(--border); border-radius:8px; padding:9px 11px; margin-bottom:6px; background:#fff; font-size:12px; }
+  .ops-row button { padding:5px 9px; font-size:11.5px; border-radius:6px; border:1px solid var(--steel); background:#fff; color:var(--steel); cursor:pointer; margin-left:4px; }
 </style>
 </head>
 <body>
@@ -67,6 +79,7 @@
       <button type="button" class="admin-tab-btn" data-admin-tab="inquiries">문의 관리</button>
       <button type="button" class="admin-tab-btn" data-admin-tab="members">회원 관리</button>
       <button type="button" class="admin-tab-btn" data-admin-tab="payments">결제·정산</button>
+      <button type="button" class="admin-tab-btn" data-admin-tab="ops" id="opsTabBtn" style="display:none;">운영 센터</button>
     </div>
 
     <!-- 요청 관리 -->
@@ -92,7 +105,7 @@
     <div id="membersTab" style="display:none;">
       <div class="filter-row" id="memberFilterRow">
         <button type="button" class="filter-btn active" data-member-type="company">업체</button>
-        <button type="button" class="filter-btn" data-member-type="worker">일용구직자</button>
+        <button type="button" class="filter-btn" data-member-type="worker">작업자</button>
         <button type="button" class="filter-btn" data-member-type="user">일반사용자</button>
       </div>
       <div id="membersList"></div>
@@ -109,6 +122,24 @@
       </div>
       <p class="req-meta" style="margin:0 0 10px;">⚠️ 정산 지급(송금) 기능은 별도 승인 전까지 비활성화되어 있습니다. 환불은 PortOne 콘솔에서 취소한 뒤 "PG 상태 재확인"을 누르면 기록됩니다.</p>
       <div id="paymentsList"></div>
+    </div>
+
+    <!-- 운영 센터 (서버에 운영 집계 기능이 적용된 경우에만 표시) -->
+    <div id="opsTab" style="display:none;">
+      <div class="ops-filters">
+        <label class="req-meta">기간(한국 시간)</label>
+        <input type="date" id="opsFrom"> ~ <input type="date" id="opsTo">
+        <select id="opsRegion"><option value="">전체 지역</option></select>
+        <select id="opsTrade"><option value="">전체 분야</option></select>
+        <select id="opsStatus"><option value="">전체 상태</option></select>
+        <input type="search" id="opsSearch" placeholder="요청번호 앞자리·주소 검색" style="min-width:160px;">
+        <button type="button" class="filter-btn" id="opsApply">조회</button>
+      </div>
+      <p class="req-meta" style="margin:0 0 8px;">모든 수치는 DB 실제 집계입니다. 테스트 결제는 거래액·수수료·지급액에서 제외됩니다. 아직 연결되지 않은 기능은 0이 아니라 "미연동"으로 표시합니다.</p>
+      <div class="ops-kpis" id="opsKpis"></div>
+      <div class="ops-section"><h3 id="opsReqTitle">요청 목록</h3><div id="opsRequests"></div></div>
+      <div class="ops-section" id="opsRefundSection"><h3>환불 요청 검토</h3><div id="opsRefunds"></div></div>
+      <div class="ops-section" id="opsNotifySection"><h3>알림 발송 기록 (실패·대기)</h3><div id="opsNotifies"></div></div>
     </div>
   </div>
 </div>
@@ -189,6 +220,169 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   });
 
+  // --- 운영 센터 ---
+  // 서버에 admin_dashboard_summary 가 없으면(마이그레이션 적용 전) 탭 자체를 숨긴다.
+  const OPS_REGIONS = ['서울','부산','대구','인천','광주','대전','울산','세종','경기','강원','충북','충남','전북','전남','경북','경남','제주'];
+  const OPS_PAY_LABELS = { ready: '결제 준비', paid: '결제 완료', failed: '결제 실패', virtual_account_issued: '가상계좌 입금 대기', expired: '입금 기한 만료', needs_review: '확인 필요', amount_mismatch: '금액 불일치', duplicate_paid: '중복 결제', refund_pending: '환불 진행', partially_refunded: '부분 환불', refunded: '환불 완료', cancelled: '취소' };
+  const OPS_REFUND_LABELS = { requested: '검토 대기', approved: '승인(처리 대기)', rejected: '거절', processing: '처리 중', completed: '완료', failed: '실패' };
+  const opsEsc = v => String(v == null ? '' : v).replace(/[&<>"']/g, ch => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+  const opsWon = n => Number(n || 0).toLocaleString('ko-KR') + '원';
+  const kstToday = () => new Date(Date.now() + 9 * 3600e3).toISOString().slice(0, 10);
+  let opsUrgentOnly = false;
+  (function initOpsFilters() {
+    const to = kstToday();
+    const from = new Date(Date.parse(to) - 29 * 86400e3).toISOString().slice(0, 10);
+    document.getElementById('opsFrom').value = from;
+    document.getElementById('opsTo').value = to;
+    document.getElementById('opsRegion').innerHTML += OPS_REGIONS.map(r => `<option value="${r}">${r}</option>`).join('');
+    document.getElementById('opsTrade').innerHTML += Object.entries(REQUEST_TYPE_LABELS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
+    document.getElementById('opsStatus').innerHTML += Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${k}">${v}</option>`).join('');
+    document.getElementById('opsApply').addEventListener('click', () => { opsUrgentOnly = false; loadOps(); });
+  })();
+  function opsArgs() {
+    return {
+      p_from: document.getElementById('opsFrom').value, p_to: document.getElementById('opsTo').value,
+      p_region: document.getElementById('opsRegion').value || null, p_trade: document.getElementById('opsTrade').value || null
+    };
+  }
+  (async function probeOps() {
+    const { error } = await supabaseClient.rpc('admin_dashboard_summary', opsArgs());
+    if (!error) document.getElementById('opsTabBtn').style.display = '';
+  })();
+
+  async function loadOps() {
+    const kpis = document.getElementById('opsKpis');
+    kpis.innerHTML = '<p class="req-meta">불러오는 중...</p>';
+    const { data: s, error } = await supabaseClient.rpc('admin_dashboard_summary', opsArgs());
+    if (error || !s) { kpis.innerHTML = '<p class="req-meta">운영 집계 기능이 서버에 아직 적용되지 않았습니다(미연동).</p>'; return; }
+    const p = s.payments || {}, st = s.settlements || {}, n = s.notifications || {}, rq = s.requests || {};
+    const off = txt => ({ off: true, txt });
+    const cards = [
+      ['요청 수', rq.total, 'requests'],
+      ['급한 요청 (30분↑ 제안 없음)', rq.no_response_30m != null ? rq.no_response_30m : '-', 'urgent', (rq.no_response_30m || 0) > 0],
+      ['첫 제안까지 평균', rq.avg_first_response_min != null ? rq.avg_first_response_min + '분' : '-', 'requests'],
+      ['받은 지원·견적', s.offers, 'requests'],
+      ['거래액 (실결제)', p.live_enabled ? opsWon(p.gross_volume) : off('실결제 미연동'), 'payments'],
+      ['수수료 수익', p.live_enabled ? opsWon(p.fee_revenue) : off('실결제 미연동'), 'payments'],
+      ['환불액', p.live_enabled ? opsWon(p.refunded) : off('실결제 미연동'), 'refunds'],
+      ['테스트 결제 (제외됨)', (p.test_payment_count || 0) + '건', 'payments'],
+      ['결제 확인 필요', (p.needs_review || 0) + '건', 'payments', (p.needs_review || 0) > 0],
+      ['가상계좌 입금 대기', (p.virtual_account_waiting || 0) + '건', 'payments'],
+      ['정산 예정 (작업 완료 전)', opsWon(st.scheduled), 'payments'],
+      ['정산 보류', (st.on_hold || 0) + '건', 'payments', (st.on_hold || 0) > 0],
+      ['지급액 (실송금)', st.payouts_enabled ? opsWon(st.paid_out) : off('지급 미연동 (잠금)'), 'payments'],
+      ['환불 요청 처리 중', (s.refund_requests_open || 0) + '건', 'refunds', (s.refund_requests_open || 0) > 0],
+      ['알림 실패·중단', ((n.failed || 0) + (n.dead || 0)) + '건', 'notify', ((n.failed || 0) + (n.dead || 0)) > 0],
+      ['채팅 신고 (미처리)', (s.chat_reports_open || 0) + '건', 'requests', (s.chat_reports_open || 0) > 0]
+    ];
+    kpis.innerHTML = cards.map(([k, v, go, warn]) => {
+      const isOff = v && v.off;
+      return `<button type="button" class="ops-kpi${warn ? ' warn' : ''}" data-ops-go="${go}"><div class="k">${opsEsc(k)}</div><div class="v${isOff ? ' off' : ''}">${opsEsc(isOff ? v.txt : (v == null ? '-' : v))}</div></button>`;
+    }).join('');
+    kpis.querySelectorAll('[data-ops-go]').forEach(b => b.addEventListener('click', () => {
+      const go = b.dataset.opsGo;
+      if (go === 'payments') { document.querySelector('[data-admin-tab="payments"]').click(); return; }
+      if (go === 'urgent') { opsUrgentOnly = true; loadOpsRequests(); return; }
+      const target = { requests: 'opsRequests', refunds: 'opsRefundSection', notify: 'opsNotifySection' }[go];
+      if (go === 'requests') { opsUrgentOnly = false; loadOpsRequests(); }
+      const el = document.getElementById(target);
+      if (el && el.scrollIntoView) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }));
+    await Promise.all([loadOpsRequests(), loadOpsRefunds(), loadOpsNotifies()]);
+  }
+
+  async function loadOpsRequests() {
+    const box = document.getElementById('opsRequests');
+    document.getElementById('opsReqTitle').textContent = opsUrgentOnly ? '급한 요청 (30분 넘게 제안 없음)' : '요청 목록';
+    const { data, error } = await supabaseClient.rpc('admin_list_requests', Object.assign(opsArgs(), {
+      p_status: document.getElementById('opsStatus').value || null,
+      p_search: document.getElementById('opsSearch').value.trim() || null,
+      p_urgent: opsUrgentOnly
+    }));
+    if (error) { box.innerHTML = '<p class="req-meta">목록을 불러오지 못했습니다.</p>'; return; }
+    if (!data || !data.length) { box.innerHTML = '<p class="req-meta">조건에 맞는 요청이 없습니다.</p>'; return; }
+    box.innerHTML = data.map(r => `<div class="ops-row" data-ops-req="${r.id}">
+        <b>${opsEsc(REQUEST_TYPE_LABELS[r.request_type] || r.request_type)}</b> · ${opsEsc(STATUS_LABELS[r.status] || r.status)} · ${opsEsc(r.region || '지역 미상')}
+        · 제안 ${r.offer_count}건${r.payment_status ? ' · 결제 ' + opsEsc(OPS_PAY_LABELS[r.payment_status] || r.payment_status) : ''}
+        <span class="req-meta">· ${new Date(r.created_at).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })} (${r.minutes_waiting}분 경과) · #${opsEsc(String(r.id).slice(0, 8))}</span>
+        <span style="float:right;"><button type="button" data-ops-timeline="${r.id}">타임라인</button><button type="button" data-ops-chat="${r.id}">채팅 열람</button></span>
+        <div class="ops-timeline" style="display:none; margin-top:8px;"></div>
+      </div>`).join('');
+    box.querySelectorAll('[data-ops-timeline]').forEach(b => b.addEventListener('click', async () => {
+      const row = b.closest('.ops-row'); const tl = row.querySelector('.ops-timeline');
+      if (tl.style.display === 'block') { tl.style.display = 'none'; return; }
+      const { data: ev, error: e2 } = await supabaseClient.rpc('admin_request_timeline', { p_request: b.dataset.opsTimeline });
+      tl.innerHTML = e2 ? '타임라인을 불러오지 못했습니다.' : (ev || []).map(x => `<div class="req-meta">${new Date(x.at).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })} · <b>${opsEsc(x.kind)}</b> ${opsEsc(JSON.stringify(x.detail || {}))}</div>`).join('') || '기록 없음';
+      tl.style.display = 'block';
+    }));
+    box.querySelectorAll('[data-ops-chat]').forEach(b => b.addEventListener('click', () => opsOpenChat(b.dataset.opsChat)));
+  }
+
+  // 관리자 채팅 열람: 목적 입력 필수, 서버에 열람 기록이 남는다
+  async function opsOpenChat(requestId) {
+    const { data: offers } = await supabaseClient.from('offers').select('id, status').eq('request_id', requestId);
+    const list = offers || [];
+    let offerId = null;
+    if (list.length) {
+      const pick = window.prompt('열람할 대화방 번호를 입력하세요 (0 = 고객센터 대화)\n' + list.map((o, i) => `${i + 1}. 제안 #${String(o.id).slice(0, 8)} (${o.status})`).join('\n'), '1');
+      if (pick === null) return;
+      const idx = parseInt(pick, 10);
+      offerId = idx >= 1 && idx <= list.length ? list[idx - 1].id : null;
+    }
+    const purpose = window.prompt('열람 목적을 입력하세요 (5자 이상, 기록에 남습니다)', '');
+    if (!purpose || purpose.trim().length < 5) { alert('열람 목적을 5자 이상 입력해야 합니다.'); return; }
+    const { error } = await supabaseClient.rpc('admin_open_chat', { p_request: requestId, p_offer: offerId, p_purpose: purpose.trim() });
+    if (error) { alert('열람 권한을 받지 못했습니다: ' + error.message); return; }
+    let q = supabaseClient.from('messages').select('sender_role, content, attachment_path, created_at').eq('request_id', requestId).order('created_at', { ascending: true }).limit(200);
+    q = offerId ? q.eq('offer_id', offerId) : q.is('offer_id', null);
+    const { data: msgs, error: mErr } = await q;
+    if (mErr) { alert('대화를 불러오지 못했습니다.'); return; }
+    alert('열람이 기록되었습니다.\n\n' + ((msgs || []).map(m => `[${m.sender_role}] ${m.content || ''}${m.attachment_path ? ' (사진)' : ''}`).join('\n') || '대화 없음'));
+  }
+
+  async function loadOpsRefunds() {
+    const box = document.getElementById('opsRefunds');
+    const { data, error } = await supabaseClient.from('refund_requests')
+      .select('id, request_id, amount, reason, status, requester_role, attempts, last_error, created_at')
+      .in('status', ['requested', 'approved', 'processing', 'failed']).order('created_at', { ascending: true }).limit(50);
+    if (error) { box.innerHTML = '<p class="req-meta">환불 요청 기능 미연동</p>'; return; }
+    if (!data || !data.length) { box.innerHTML = '<p class="req-meta">처리할 환불 요청이 없습니다.</p>'; return; }
+    box.innerHTML = data.map(r => `<div class="ops-row">
+        <b>${opsWon(r.amount)}</b> · ${opsEsc(OPS_REFUND_LABELS[r.status] || r.status)} · ${r.requester_role === 'admin' ? '관리자 요청' : '고객 요청'}
+        <span class="req-meta">· 요청 #${opsEsc(String(r.request_id).slice(0, 8))} · ${new Date(r.created_at).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })}${r.attempts ? ' · 시도 ' + r.attempts + '회' : ''}</span>
+        <div class="req-meta">사유: ${opsEsc(r.reason)}${r.last_error ? ' · 오류: ' + opsEsc(r.last_error) : ''}</div>
+        ${r.status === 'requested' ? `<div style="margin-top:6px;"><button type="button" data-refund-approve="${r.id}">승인</button><button type="button" data-refund-reject="${r.id}">거절</button></div>` : ''}
+      </div>`).join('');
+    box.querySelectorAll('[data-refund-approve],[data-refund-reject]').forEach(b => b.addEventListener('click', async () => {
+      const approve = !!b.dataset.refundApprove;
+      const id = b.dataset.refundApprove || b.dataset.refundReject;
+      const note = window.prompt(approve ? '승인 메모 (선택)' : '거절 사유 (필수)', '');
+      if (note === null) return;
+      if (!approve && note.trim().length < 2) { alert('거절 사유를 입력해주세요.'); return; }
+      const { error: e2 } = await supabaseClient.rpc('admin_review_refund', { p_refund_id: id, p_approve: approve, p_note: note.trim() || null });
+      if (e2) { alert('처리 실패: ' + e2.message); return; }
+      alert(approve ? '승인했습니다. 실제 PG 취소는 환불 처리 단계에서 진행됩니다(현재 모의 처리만 허용).' : '거절했습니다.');
+      loadOpsRefunds();
+    }));
+  }
+
+  async function loadOpsNotifies() {
+    const box = document.getElementById('opsNotifies');
+    const { data, error } = await supabaseClient.from('notification_outbox')
+      .select('id, status, attempts, last_error, created_at, next_attempt_at, link')
+      .in('status', ['failed', 'dead', 'pending']).order('created_at', { ascending: false }).limit(50);
+    if (error) { box.innerHTML = '<p class="req-meta">알림 발송 기록 미연동</p>'; return; }
+    if (!data || !data.length) { box.innerHTML = '<p class="req-meta">실패하거나 대기 중인 알림이 없습니다.</p>'; return; }
+    box.innerHTML = data.map(o => `<div class="ops-row">#${o.id} · <b>${opsEsc(o.status)}</b> · 시도 ${o.attempts}회
+        <span class="req-meta">· ${new Date(o.created_at).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' })}${o.last_error ? ' · ' + opsEsc(o.last_error) : ''}</span>
+        ${o.status !== 'pending' ? `<button type="button" data-notify-retry="${o.id}">다시 보내기</button>` : ''}</div>`).join('');
+    box.querySelectorAll('[data-notify-retry]').forEach(b => b.addEventListener('click', async () => {
+      const { error: e2 } = await supabaseClient.rpc('admin_retry_notification', { p_id: Number(b.dataset.notifyRetry) });
+      if (e2) { alert('재시도 등록 실패: ' + e2.message); return; }
+      loadOpsNotifies();
+    }));
+  }
+
   // --- 탭 전환 ---
   document.querySelectorAll('[data-admin-tab]').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -199,6 +393,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       document.getElementById('inquiriesTab').style.display = target === 'inquiries' ? 'block' : 'none';
       document.getElementById('membersTab').style.display = target === 'members' ? 'block' : 'none';
       document.getElementById('paymentsTab').style.display = target === 'payments' ? 'block' : 'none';
+      document.getElementById('opsTab').style.display = target === 'ops' ? 'block' : 'none';
+      if (target === 'ops') loadOps();
       if (target === 'inquiries') loadInquiries();
       if (target === 'members') loadMembers();
       if (target === 'payments') loadPayments();
@@ -485,7 +681,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           </div>
         `;
       } else if (currentMemberType === 'worker') {
-        const label = m.phone || '구직자';
+        const label = m.phone || '작업자';
         const workerTypesLabel = (m.worker_types || []).join(', ') || '-';
         bodyHtml = `
           <div style="display:flex; justify-content:space-between; align-items:center;">

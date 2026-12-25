@@ -39,7 +39,7 @@ after(async () => {
 
 // cfgSource: 브라우저 안에서 실행될 window.__fakeConfig 설정 코드(문자열)
 async function openPage(urlPath, cfgSource) {
-  const context = await browser.newContext();
+  const context = await browser.newContext(process.env.SCREENSHOT_DIR ? { deviceScaleFactor: 2 } : {});
   const page = await context.newPage();
   const dialogs = [];
   page.on('dialog', async (d) => { dialogs.push(d.message()); await d.accept(); });
@@ -128,8 +128,8 @@ test('[결제] PC 결제: 금액은 서버가 정하고, 확정은 서버(paymen
   await page.evaluate(() => [...document.querySelectorAll('#myPageRequestHistory button')].find((b) => b.innerText === '결제하기').click());
   await page.waitForFunction(() => window.__calls.some((c) => c.kind === 'function' && c.name === 'payment-complete'));
   const all = await calls(page);
-  const rpc = all.find((c) => c.kind === 'rpc');
-  assert.deepEqual(rpc, { kind: 'rpc', fn: 'create_payment_intent', args: { p_request_id: 'req-1' } });
+  const rpc = all.find((c) => c.kind === 'rpc' && c.fn === 'create_payment_intent');
+  assert.deepEqual(rpc, { kind: 'rpc', fn: 'create_payment_intent', args: { p_request_id: 'req-1' } }, '결제수단 기능이 없는 서버: 예전 인자 그대로(카드)');
   const req = await page.evaluate(() => window.__portoneRequests[0]);
   assert.equal(req.paymentId, PID, '서버가 발급한 paymentId 사용');
   assert.equal(req.totalAmount, 1100000, '서버가 계산한 금액 사용');
@@ -140,6 +140,34 @@ test('[결제] PC 결제: 금액은 서버가 정하고, 확정은 서버(paymen
   assert.ok(dialogs.some((d) => d.includes('공사대금 1,100,000원 (의뢰자 수수료 없음)') && d.includes('결제 금액 1,100,000원')), '결제 전 서버 금액 내역 안내');
   await page.waitForFunction(() => true);
   assert.ok(dialogs.some((d) => d.includes('매칭이 확정')), dialogs.join(' | '));
+  await context.close();
+});
+
+test('[결제수단] 서버가 허용한 수단만 표시, 가상계좌 선택 시 서버에 수단 전달·발급은 결제 완료로 안내 안 함', async () => {
+  const cfg = PAY_CFG.replace("rpc: (fn, args) => fn === 'create_payment_intent'",
+    "rpc: (fn, args) => fn === 'payment_public_config' ? { data: { methods: ['CARD', 'VIRTUAL_ACCOUNT'], live: false, virtual_account_valid_hours: 24 }, error: null } : fn === 'create_payment_intent'")
+    .replace("name === 'payment-complete' ? { data: { result: 'matched', message: 'ok' }, error: null }",
+             "name === 'payment-complete' ? { data: { result: 'issued', message: '가상계좌가 발급되었습니다. 입금 기한 안에 입금하시면 확인 후 매칭이 확정됩니다.' }, error: null }");
+  const { page, dialogs, context } = await openPage('/', cfg);
+  await page.waitForSelector('#myPageBtn');
+  await page.click('#myPageBtn');
+  await page.waitForFunction(() => [...document.querySelectorAll('#myPageRequestHistory button')].some((b) => b.innerText === '결제하기'));
+  await page.evaluate(() => [...document.querySelectorAll('#myPageRequestHistory button')].find((b) => b.innerText === '결제하기').click());
+  await page.waitForSelector('#payMethodChooser');
+  const labels = await page.$$eval('#payMethodChooser [data-pay-method]', (bs) => bs.map((b) => b.innerText));
+  assert.deepEqual(labels, ['카드', '가상계좌(무통장 입금)', '취소'], '허용 수단(카드·가상계좌)만 표시, 계좌이체는 미허용');
+  await page.click('#payMethodChooser [data-pay-method="VIRTUAL_ACCOUNT"]');
+  await page.waitForFunction(() => window.__calls.some((c) => c.kind === 'function' && c.name === 'payment-complete'));
+  const all = await calls(page);
+  assert.deepEqual(all.find((c) => c.kind === 'rpc' && c.fn === 'create_payment_intent').args, { p_request_id: 'req-1', p_pay_method: 'VIRTUAL_ACCOUNT' });
+  const req = await page.evaluate(() => window.__portoneRequests[0]);
+  assert.equal(req.payMethod, 'VIRTUAL_ACCOUNT');
+  assert.deepEqual(req.virtualAccount, { accountExpiry: { validHours: 24 } });
+  assert.ok(dialogs.some((d) => d.includes('입금이 확인되어야 매칭이 확정')), '결제 전 가상계좌 안내');
+  await page.waitForFunction(() => true);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.ok(dialogs.some((d) => d.includes('가상계좌가 발급')), dialogs.join(' | '));
+  assert.ok(!dialogs.some((d) => d.includes('매칭이 확정되었습니다')), '가상계좌 발급을 결제 완료로 안내하지 않음');
   await context.close();
 });
 
@@ -233,9 +261,9 @@ test('[관리자] 창립 멤버 저장은 관리자 전용 RPC 로 보낸다', a
   await page.waitForSelector('[data-save-founding="comp-1"]');
   await page.check('input[data-founding-id="comp-1"]');
   await page.click('[data-save-founding="comp-1"]');
-  await page.waitForFunction(() => window.__calls.some((c) => c.kind === 'rpc'));
+  await page.waitForFunction(() => window.__calls.some((c) => c.kind === 'rpc' && c.fn === 'admin_update_profile_flags'));
   const all = await calls(page);
-  assert.deepEqual(all.find((c) => c.kind === 'rpc'), { kind: 'rpc', fn: 'admin_update_profile_flags', args: { p_target_id: 'comp-1', p_founding_member: true } });
+  assert.deepEqual(all.find((c) => c.kind === 'rpc' && c.fn === 'admin_update_profile_flags'), { kind: 'rpc', fn: 'admin_update_profile_flags', args: { p_target_id: 'comp-1', p_founding_member: true } });
   assert.ok(!all.some((c) => c.table === 'profiles' && c.op === 'update'), '직접 update 하지 않음');
   await new Promise((r) => setTimeout(r, 100));
   assert.ok(dialogs.includes('저장되었습니다.'));
@@ -282,9 +310,203 @@ test('[관리자] 결제·정산 탭: 관리 작업은 관리자 RPC 로만, 지
   assert.ok(text.includes('총액 450,000원 − 수수료 45,000원 = 405,000원'), text);
   assert.ok(await page.locator('#paymentsList button:has-text("지급(비활성)")').isDisabled(), '지급 버튼 비활성');
   await page.click('[data-pay-act="complete"]');
-  await page.waitForFunction(() => window.__calls.some((c) => c.kind === 'rpc'));
-  const rpc = (await calls(page)).find((c) => c.kind === 'rpc');
+  await page.waitForFunction(() => window.__calls.some((c) => c.kind === 'rpc' && c.fn === 'admin_mark_work_completed'));
+  const rpc = (await calls(page)).find((c) => c.kind === 'rpc' && c.fn === 'admin_mark_work_completed');
   assert.deepEqual(rpc, { kind: 'rpc', fn: 'admin_mark_work_completed', args: { p_request_id: 'req-1' } });
   assert.ok(!(await calls(page)).some((c) => ['payments', 'settlements', 'work_requests'].includes(c.table) && c.op !== 'select'), '테이블 직접 변경 없음');
+  await context.close();
+});
+
+// ---------------- 운영 센터 (REV-003) ----------------
+const ADMIN_BASE = `
+  const session = { user: { id: 'admin-1', user_metadata: {} }, access_token: 'x' };
+  const profile = (q) => (q.table === 'profiles' && q.single) ? { data: { is_admin: true }, error: null } : undefined;`;
+const SHOT_DIR = process.env.SCREENSHOT_DIR || '';
+
+test('[운영센터] 서버에 집계 기능이 없으면 탭을 숨긴다(운영 노출 방지)', async () => {
+  const { page, context } = await openPage('/admin.html', ADMIN_BASE + `
+    return { session, table: profile,
+      rpc: (fn) => fn === 'admin_dashboard_summary' ? { data: null, error: { code: 'PGRST202', message: 'not found' } } : { data: null, error: null } };`);
+  await page.waitForFunction(() => window.__calls.some((c) => c.kind === 'rpc' && c.fn === 'admin_dashboard_summary'));
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(await page.locator('#opsTabBtn').isVisible(), false);
+  await context.close();
+});
+
+test('[운영센터] 실제 집계만 표시, 미연동은 0 대신 "미연동", 환불 검토·알림 재시도·채팅 열람 목적 기록', async () => {
+  const { page, dialogs, context } = await openPage('/admin.html', ADMIN_BASE + `
+    const summary = {
+      requests: { total: 42, no_response_30m: 3, avg_first_response_min: 18.5, by_status: {}, by_type: {} },
+      offers: 97,
+      payments: { live_enabled: false, live_paid_count: 0, gross_volume: 0, refunded: 0, fee_revenue: 0, needs_review: 1, virtual_account_waiting: 2, test_payment_count: 5 },
+      settlements: { scheduled: 1350000, ready: 0, on_hold: 1, paid_out: 0, payouts_enabled: false },
+      refund_requests_open: 1, notifications: { pending: 2, failed: 1, dead: 0 }, chat_reports_open: 0 };
+    const reqs = [
+      { id: 'aaaaaaaa-0000-0000-0000-000000000001', created_at: '2026-12-24T23:10:00Z', request_type: 'manpower', status: 'pending', region: '경기', offer_count: 0, payment_status: null, minutes_waiting: 95 },
+      { id: 'bbbbbbbb-0000-0000-0000-000000000002', created_at: '2026-12-24T21:00:00Z', request_type: 'demolition', status: 'payment_pending', region: '서울', offer_count: 3, payment_status: 'virtual_account_issued', minutes_waiting: 225 }];
+    return { session,
+      table: (q) => profile(q)
+        || (q.table === 'refund_requests' ? { data: [{ id: 'rf-1', request_id: 'bbbbbbbb-0000', amount: 300000, reason: '일정 취소(테스트)', status: 'requested', requester_role: 'customer', attempts: 0, last_error: null, created_at: '2026-12-24T22:00:00Z' }], error: null } : undefined)
+        || (q.table === 'notification_outbox' ? { data: [{ id: 77, status: 'failed', attempts: 2, last_error: 'fake: 503', created_at: '2026-12-24T22:30:00Z', next_attempt_at: '2026-12-24T22:34:00Z', link: '/' }], error: null } : undefined)
+        || (q.table === 'offers' ? { data: [], error: null } : undefined)
+        || (q.table === 'messages' ? { data: [{ sender_role: 'customer', content: '문의드립니다', attachment_path: null, created_at: '2026-12-24T22:00:00Z' }], error: null } : undefined),
+      rpc: (fn) => fn === 'admin_dashboard_summary' ? { data: summary, error: null }
+        : fn === 'admin_list_requests' ? { data: reqs, error: null }
+        : fn === 'admin_request_timeline' ? { data: [{ at: '2026-12-24T21:00:00Z', kind: 'request_created', detail: {} }, { at: '2026-12-24T21:20:00Z', kind: 'offer', detail: { status: 'pending' } }], error: null }
+        : { data: 'ok', error: null } };`);
+  await page.setViewportSize({ width: 1100, height: 1400 });
+  await page.waitForSelector('#opsTabBtn', { state: 'visible' });
+  await page.click('#opsTabBtn');
+  await page.waitForSelector('.ops-kpi');
+  await page.waitForSelector('[data-refund-approve]');
+  await page.waitForSelector('[data-notify-retry]');
+  const kpi = await page.locator('#opsKpis').innerText();
+  assert.ok(kpi.includes('실결제 미연동'), '실결제 미적용: 0원 대신 미연동');
+  assert.ok(kpi.includes('지급 미연동'), '지급 잠금: 미연동');
+  assert.ok(!/거래액 \(실결제\)\s*0원/.test(kpi), '거래액을 0원으로 보이지 않음');
+  assert.ok(kpi.includes('5건') && kpi.includes('테스트 결제'), '테스트 결제는 따로 표시');
+  assert.ok(kpi.includes('1,350,000원'), '정산 예정액(실제 집계)');
+  const all = await calls(page);
+  const sum = all.find((c) => c.kind === 'rpc' && c.fn === 'admin_dashboard_summary');
+  assert.match(sum.args.p_from, /^\d{4}-\d{2}-\d{2}$/);
+  if (SHOT_DIR) await page.screenshot({ path: path.join(SHOT_DIR, 'admin-ops-center.png'), fullPage: true });
+
+  // 필터: 지역·분야·검색이 서버 인자로 전달
+  await page.selectOption('#opsRegion', '경기');
+  await page.selectOption('#opsTrade', 'manpower');
+  await page.fill('#opsSearch', 'aaaa');
+  await page.click('#opsApply');
+  await page.waitForFunction(() => window.__calls.filter((c) => c.fn === 'admin_list_requests').length >= 2);
+  const lr = (await calls(page)).filter((c) => c.fn === 'admin_list_requests').pop();
+  assert.equal(lr.args.p_region, '경기'); assert.equal(lr.args.p_trade, 'manpower'); assert.equal(lr.args.p_search, 'aaaa'); assert.equal(lr.args.p_urgent, false);
+
+  // KPI 클릭 → 급한 요청 목록
+  await page.click('[data-ops-go="urgent"]');
+  await page.waitForFunction(() => window.__calls.some((c) => c.fn === 'admin_list_requests' && c.args.p_urgent === true));
+
+  // 타임라인
+  await page.click('[data-ops-timeline="aaaaaaaa-0000-0000-0000-000000000001"]');
+  await page.waitForSelector('.ops-timeline:visible');
+  if (SHOT_DIR) await page.screenshot({ path: path.join(SHOT_DIR, 'admin-ops-timeline.png'), fullPage: true });
+
+  // 환불 승인 → 서버 함수만 호출
+  await page.click('[data-refund-approve="rf-1"]');
+  await page.waitForFunction(() => window.__calls.some((c) => c.fn === 'admin_review_refund'));
+  assert.deepEqual((await calls(page)).find((c) => c.fn === 'admin_review_refund').args, { p_refund_id: 'rf-1', p_approve: true, p_note: null });
+
+  // 알림 재시도
+  await page.click('[data-notify-retry="77"]');
+  await page.waitForFunction(() => window.__calls.some((c) => c.fn === 'admin_retry_notification'));
+  assert.deepEqual((await calls(page)).find((c) => c.fn === 'admin_retry_notification').args, { p_id: 77 });
+  assert.ok(!(await calls(page)).some((c) => ['refund_requests', 'notification_outbox', 'payments', 'settlements'].includes(c.table) && c.op !== 'select'), '테이블 직접 변경 없음');
+  await context.close();
+});
+
+test('[운영센터] 채팅 열람은 목적 입력 후 서버 기록(admin_open_chat)을 먼저 남긴다', async () => {
+  const { page, context } = await openPage('/admin.html', ADMIN_BASE + `
+    return { session,
+      table: (q) => profile(q) || (q.table === 'offers' ? { data: [], error: null } : undefined)
+        || (q.table === 'messages' ? { data: [], error: null } : undefined),
+      rpc: (fn) => fn === 'admin_dashboard_summary' ? { data: { requests: {}, payments: {}, settlements: {}, notifications: {} }, error: null }
+        : fn === 'admin_list_requests' ? { data: [{ id: 'cccccccc-0000-0000-0000-000000000003', created_at: '2026-12-24T23:10:00Z', request_type: 'waste', status: 'pending', region: null, offer_count: 0, payment_status: null, minutes_waiting: 5 }], error: null }
+        : { data: null, error: null } };`);
+  // 기본 대화상자 처리기와 겹치지 않도록 입력창만 테스트 답으로 대체
+  await page.evaluate(() => { const a = ['짧음', '분쟁 신고 확인을 위한 열람']; window.prompt = () => a.shift(); });
+  await page.waitForSelector('#opsTabBtn', { state: 'visible' });
+  await page.click('#opsTabBtn');
+  await page.waitForSelector('[data-ops-chat]');
+  assert.ok((await page.locator('#opsRequests').innerText()).includes('지역 미상'), '지역을 지어내지 않음');
+  await page.click('[data-ops-chat]');
+  await new Promise((r) => setTimeout(r, 200));
+  let all = await calls(page);
+  assert.ok(!all.some((c) => c.fn === 'admin_open_chat'), '목적 5자 미만이면 열람 안 함');
+  assert.ok(!all.some((c) => c.table === 'messages'), '기록 없이 대화 조회 안 함');
+  await page.click('[data-ops-chat]');
+  await page.waitForFunction(() => window.__calls.some((c) => c.table === 'messages'));
+  all = await calls(page);
+  const openIdx = all.findIndex((c) => c.fn === 'admin_open_chat');
+  const msgIdx = all.findIndex((c) => c.table === 'messages');
+  assert.ok(openIdx >= 0 && openIdx < msgIdx, '열람 기록 → 조회 순서');
+  assert.deepEqual(all[openIdx].args, { p_request: 'cccccccc-0000-0000-0000-000000000003', p_offer: null, p_purpose: '분쟁 신고 확인을 위한 열람' });
+  await context.close();
+});
+
+// ---------------- 고정 인건비 (인력) ----------------
+const MP_POSTING = { request_id: 'req-mp', version: 1, work_days: 2, time_slot: '종일', start_time: '08:00:00', end_time: '17:00:00', work_hours: 8,
+  items: [{ key: '보통인력/일반인부/일반잡부', group: '보통인력', trade: '일반인부', name: '일반잡부', base_wage: 160000, equip_fee: 0, labor_wage: 160000, count: 2 },
+          { key: '기술인력/철거공/철거기공', group: '기술인력', trade: '철거공', name: '철거기공', base_wage: 230000, equip_fee: 0, labor_wage: 230000, count: 1 }] };
+
+test('[고정인건비] 작업자 지원은 금액 입력 없이 공고 금액·조건 그대로, 직종만 선택', async () => {
+  const { page, dialogs, context } = await openPage('/', `
+    const session = { user: { id: 'wk-1', user_metadata: {} }, access_token: 'x' };
+    return { session, table: (q) => {
+      if (q.table === 'profiles' && q.single) return { data: { user_type: 'worker', worker_types: ['일반잡부'] }, error: null };
+      if (q.table === 'work_requests' && q.op === 'select' && !q.single)
+        return { data: [{ id: 'req-mp', request_type: 'manpower', status: 'pending', created_at: '2026-12-24T00:00:00Z', payload: { fields: { manpowerLocation: '경기 수원시' }, selections: {} }, photo_urls: [] }], error: null };
+      if (q.table === 'manpower_postings') return { data: [${JSON.stringify(MP_POSTING)}], error: null };
+    }};`);
+  await page.waitForSelector('#myPageBtn');
+  await page.click('#myPageBtn');
+  await page.waitForSelector('[data-submit-offer="req-mp"]', { state: 'attached' });
+  assert.equal(await page.locator('#offerPrice-req-mp').count(), 0, '인력 지원 폼에 금액 입력 없음');
+  const form = await page.locator('.offer-form-req-mp').textContent();
+  assert.ok(form.includes('금액은 입력하지 않으며'), form);
+  const detail = await page.locator('.browse-detail-req-mp').textContent();
+  assert.ok(detail.includes('일반잡부 × 2명') && detail.includes('160,000원 (고정)') && detail.includes('08:00~17:00'), detail);
+  await page.evaluate(() => {
+    document.getElementById('offerItem-req-mp').value = '기술인력/철거공/철거기공';
+    document.querySelector('[data-submit-offer="req-mp"]').click();
+  });
+  await page.waitForFunction(() => window.__calls.some((c) => c.table === 'offers' && c.op === 'insert'));
+  const ins = (await calls(page)).find((c) => c.table === 'offers' && c.op === 'insert');
+  assert.equal(ins.payload.posting_item_key, '기술인력/철거공/철거기공');
+  assert.ok(!('price' in ins.payload) && !('price_amount' in ins.payload), '작업자는 금액을 보내지 않음');
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(dialogs.some((d) => d.includes('지원이 제출')), dialogs.join(' | '));
+  await context.close();
+});
+
+test('[고정인건비] 모집 조건 확정 전인 인력 요청에는 지원 버튼을 막는다', async () => {
+  const { page, context } = await openPage('/', `
+    const session = { user: { id: 'wk-1', user_metadata: {} }, access_token: 'x' };
+    return { session, table: (q) => {
+      if (q.table === 'profiles' && q.single) return { data: { user_type: 'worker' }, error: null };
+      if (q.table === 'work_requests' && q.op === 'select' && !q.single)
+        return { data: [{ id: 'req-old', request_type: 'manpower', status: 'pending', created_at: '2026-12-24T00:00:00Z', payload: { fields: {}, selections: {} }, photo_urls: [] }], error: null };
+      if (q.table === 'manpower_postings') return { data: [], error: null };
+    }};`);
+  await page.waitForSelector('#myPageBtn');
+  await page.click('#myPageBtn');
+  await page.waitForSelector('[data-toggle-offer="req-old"]', { state: 'attached' });
+  const btn = page.locator('[data-toggle-offer="req-old"]');
+  assert.ok(await btn.isDisabled());
+  assert.ok((await btn.textContent()).includes('모집 조건 확정 전'));
+  await context.close();
+});
+
+test('[고정인건비] 의뢰인 제안 목록은 견적가 대신 공고 금액, 조건 변경 동의 대기 표시', async () => {
+  const { page, context } = await openPage('/', `
+    const session = ${JSON.stringify(CUSTOMER)};
+    const posting = Object.assign(${JSON.stringify(MP_POSTING)}, { version: 2 });
+    return { session, table: (q) => {
+      if (q.table === 'profiles' && q.single) return { data: { user_type: 'user' }, error: null };
+      if (q.table === 'work_requests' && q.single) return { data: { status: 'pending' }, error: null };
+      if (q.table === 'work_requests' && q.op === 'select')
+        return { data: [{ id: 'req-mp', request_type: 'manpower', status: 'pending', created_at: '2026-12-24T00:00:00Z', payload: { fields: {} } }], error: null };
+      if (q.table === 'offers') return { data: [
+        { id: 'of-1', price: null, available_date: null, note: '', status: 'pending', company_id: 'wk-1', posting_item_key: '보통인력/일반인부/일반잡부', posting_version: 2 },
+        { id: 'of-2', price: null, available_date: null, note: '', status: 'pending', company_id: 'wk-2', posting_item_key: '보통인력/일반인부/일반잡부', posting_version: 1 }], error: null };
+      if (q.table === 'manpower_postings') return { data: [posting], error: null };
+      if (q.table === 'profiles') return { data: [{ id: 'wk-1', company_name: '작업자A' }, { id: 'wk-2', company_name: '작업자B' }], error: null };
+    }};`);
+  await page.waitForSelector('#myPageBtn');
+  await page.click('#myPageBtn');
+  await page.waitForFunction(() => [...document.querySelectorAll('#myPageRequestHistory button')].some((b) => b.innerText === '받은 제안 보기'));
+  await page.evaluate(() => [...document.querySelectorAll('#myPageRequestHistory button')].find((b) => b.innerText === '받은 제안 보기').click());
+  await page.waitForFunction(() => (document.getElementById('myPageOffersList') || {}).innerText?.includes('공고 금액'));
+  const txt = await page.locator('#myPageOffersList').innerText();
+  assert.ok(txt.includes('1일 160,000원'), txt);
+  assert.ok(!txt.includes('제시 견적'), '인력은 견적가 표시 안 함');
+  assert.ok(txt.includes('현재 조건 동의') && txt.includes('바뀐 조건 동의 대기'), txt);
   await context.close();
 });

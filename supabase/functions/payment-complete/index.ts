@@ -4,7 +4,7 @@
 //
 // 필요한 환경변수 (Supabase 대시보드 > Edge Functions > Secrets, 코드·저장소에 넣지 말 것)
 //   PORTONE_API_SECRET   PortOne 콘솔 > 결제 연동 > API Secret (V2)
-//   PORTONE_STORE_ID     (선택) 상점 ID 일치 확인용
+//   PORTONE_STORE_ID     (필수) 상점 ID. 없으면 결제 확인을 진행하지 않음(차단)
 //   SUPABASE_URL / SUPABASE_ANON_KEY / SUPABASE_SERVICE_ROLE_KEY  (Supabase 가 자동 제공)
 // =====================================================================
 import { createClient } from "npm:@supabase/supabase-js@2";
@@ -38,6 +38,8 @@ const MESSAGES: Record<string, string> = {
   refunded: "결제가 환불(취소) 처리되었습니다.",
   already_refunded: "이미 환불(취소)된 결제입니다.",
   partially_refunded: "결제 금액 일부가 환불되었습니다. 담당자가 확인 후 연락드릴게요.",
+  issued: "가상계좌가 발급되었습니다. 입금 기한 안에 입금하시면 확인 후 매칭이 확정됩니다.",
+  already_issued: "가상계좌 입금을 기다리고 있습니다. 입금이 확인되면 매칭이 확정됩니다.",
 };
 
 Deno.serve(async (req) => {
@@ -48,7 +50,8 @@ Deno.serve(async (req) => {
   const supabaseUrl = Deno.env.get("SUPABASE_URL");
   const anonKey = Deno.env.get("SUPABASE_ANON_KEY");
   const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
-  if (!apiSecret || !supabaseUrl || !anonKey || !serviceKey) {
+  const storeId = Deno.env.get("PORTONE_STORE_ID");
+  if (!storeId || !apiSecret || !supabaseUrl || !anonKey || !serviceKey) {
     console.error("payment-complete: 환경변수 누락");
     return json({ error: "server_not_configured" }, 500);
   }
@@ -90,7 +93,7 @@ Deno.serve(async (req) => {
     const result = await syncPayment(paymentId, {
       getPayment: (id) => getPortOnePayment(id, apiSecret),
       rpc: (fn, args) => admin.rpc(fn, args),
-      expectedStoreId: Deno.env.get("PORTONE_STORE_ID") ?? undefined,
+      expectedStoreId: storeId,
     });
     if (["amount_mismatch", "duplicate_paid", "needs_review", "store_mismatch", "invalid_state", "partially_refunded"].includes(result)) {
       console.warn("payment-complete: 확인 필요", { paymentId, result });
