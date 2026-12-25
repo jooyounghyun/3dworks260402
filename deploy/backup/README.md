@@ -26,6 +26,30 @@
 3. 질문이 나오면 연결 문자열, 프로젝트 주소, service_role 키를 붙여넣는다. 비밀값은 화면에 보이지 않는다.
 4. 마지막 줄에 **`결과: 백업 검증 통과`**가 나와야 한다.
 
+## Windows UCRT64 실행 명령 (2026-12-25 버전)
+기존 백업 폴더가 있는 곳에서 UCRT64 터미널을 열고 아래를 순서대로 실행한다.
+
+1. 기존(검증 실패) 백업 폴더를 지우지 않고 이름만 바꿔 보존한다.
+   ```bash
+   for d in 3dworks-backup-*; do case "$d" in *-검증실패) ;; *) mv "$d" "$d-검증실패" ;; esac; done
+   ```
+2. 최신 스크립트를 받는다.
+   ```bash
+   curl -fsSL -o backup.sh https://raw.githubusercontent.com/jooyounghyun/3dworks260402/claude/awesome-hamilton-eauxis/deploy/backup/backup.sh
+   ```
+3. 버전을 확인한다. `2026-12-25`가 보여야 한다.
+   ```bash
+   grep -m1 SCRIPT_VERSION backup.sh
+   ```
+4. 진단을 실행한다. 읽기만 하고 백업 파일은 만들지 않는다.
+   ```bash
+   bash backup.sh --diagnose
+   ```
+5. 백업을 실행한다.
+   ```bash
+   bash backup.sh
+   ```
+
 ## 스크립트가 확인하는 것 (하나라도 어긋나면 실패)
 1. 덤프 목차에 표마다 데이터 항목이 있는지 확인한다.
 2. 표마다 운영 DB 건수와 덤프 건수가 같은지 확인한다.

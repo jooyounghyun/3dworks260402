@@ -42,6 +42,7 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.headers.get('Authorization') != 'Bearer test-service-key': self.send_response(401); self.end_headers(); return
         pre = '/storage/v1/object/'
+        if any(ord(ch) > 127 or ch == ' ' for ch in self.path): self.send_response(400); self.end_headers(); return  # 인코딩 안 된 경로 거부
         p = urllib.parse.unquote(self.path)
         f = os.path.join(root, p[len(pre):]) if p.startswith(pre) else ''
         if not f or not os.path.isfile(f): self.send_response(404); self.end_headers(); return
@@ -54,10 +55,11 @@ PY
 python3 -I "$WORK/srv.py" "$WORK/files" "$SPORT" & SRV=$!
 sleep 1
 run_backup() {  # $1=출력 폴더, $2=PATH 앞에 붙일 폴더(없으면 빈 문자열), 나머지=추가 환경변수
-  local out="$1" pre="$2"; shift 2
+  local out="$1" pre="$2" arg="" a; shift 2
+  for a in "$@"; do [[ "$a" == BACKUP_MODE_ARG=* ]] && arg="${a#*=}"; done
   env "$@" PATH="${pre:+$pre:}$PATH" SUPABASE_DB_URL="$URL" SUPABASE_PROJECT_URL="http://127.0.0.1:$SPORT" \
     SUPABASE_SERVICE_KEY="test-service-key" BACKUP_DIR="$out" MIN_PG_DUMP=16 \
-    bash "$ROOT/deploy/backup/backup.sh" > "$out.log" 2>&1
+    bash "$ROOT/deploy/backup/backup.sh" $arg > "$out.log" 2>&1
 }
 check() { if [ "$2" = "$3" ]; then echo "PASS $1"; else echo "FAIL $1 (기대 $3, 실제 $2)"; cat "$WORK"/*.log 2>/dev/null | tail -40; exit 1; fi; }
 
@@ -69,6 +71,16 @@ for b in psql pg_restore; do
   chmod +x "$WORK/crlf/$b"
 done
 check "CR 대체 프로그램 동작 확인" "$(PATH="$WORK/crlf:$PATH" psql "$URL" -X -t -A -c 'select 1' | od -c | head -1 | grep -c '\\r')" "1"
+
+# 진단 모드: 덤프·다운로드 없이 읽기 전용 점검
+for mode in linux windows-crlf; do
+  pre=""; [ "$mode" = windows-crlf ] && pre="$WORK/crlf"
+  run_backup "$WORK/diag-$mode" "$pre" "BACKUP_MODE_ARG=--diagnose" || { cat "$WORK/diag-$mode.log"; exit 1; }
+done
+check "[진단] CR 감지 (linux=아니오, windows=예)" \
+  "$(grep -h 'CR(줄끝' "$WORK"/diag-*/backup-summary.txt | grep -o '감지: [^ ]*' | tr '\n' ' ')" "감지: 아니오 감지: 예 "
+check "[진단] 덤프·사진 파일을 만들지 않음" "$(find "$WORK"/diag-* -name '*.dump' -o -path '*storage/*' -type f | wc -l | tr -d ' ')" "0"
+check "[진단] storage.objects 기록 확인" "$(grep -c 'storage.objects: 2개, 크기 기록 2개, MD5 eTag 2개' "$WORK/diag-windows-crlf/backup-summary.txt")" "1"
 
 for mode in linux windows-crlf; do
   OUTDIR="$WORK/out-$mode"; pre=""; [ "$mode" = windows-crlf ] && pre="$WORK/crlf"
@@ -116,6 +128,7 @@ run_backup "$WORK/neg-drop" "$WORK/drop"; rc=$?
 check "덤프에서 행 하나 누락 → 건수 불일치로 실패" "$rc|$(grep -c '실패 public.profiles: 건수' "$WORK/neg-drop/backup-summary.txt")" "2|1"
 run_backup "$WORK/neg-alter" "$WORK/alter"; rc=$?
 check "건수는 같고 값 하나만 다름 → 내용 해시 불일치로 실패" "$rc|$(grep -c '실패 public.timeline: 건수는' "$WORK/neg-alter/backup-summary.txt")" "2|1"
+check "불일치 시 어긋난 행 수만 진단 출력(내용 없음)" "$(grep -c '진단: 운영에만 있는 행 1, 덤프에만 있는 행 1' "$WORK/neg-alter/backup-summary.txt")|$(grep -c '1234' "$WORK/neg-alter/backup-summary.txt" || true)" "1|0"
 # 기존 백업 폴더 보존
 before=$(cd "$WORK/out-linux" && sha256sum -c SHA256SUMS >/dev/null 2>&1 && ls -R | sha256sum)
 run_backup "$WORK/out-linux" ""; rc=$?

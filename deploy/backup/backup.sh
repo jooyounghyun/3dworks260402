@@ -16,13 +16,17 @@
 # =====================================================================
 set -euo pipefail
 umask 077
+SCRIPT_VERSION="2026-12-25 (CRLF 처리 + 내용 해시 + MD5 + 진단)"
+MODE="${1:-backup}"   # backup | --diagnose
 export LC_ALL=C          # 정렬·비교를 운영체제 언어 설정과 무관하게
 export PGTZ=UTC          # pg_dump 와 psql 의 시간 표기를 같게 (내용 해시 비교용)
 export PGDATESTYLE=ISO
 export PGCLIENTENCODING=UTF8
 
 STAMP="$(date +%Y%m%d-%H%M%S)"
-OUT="${BACKUP_DIR:-$PWD/3dworks-backup-$STAMP}"
+echo "backup.sh 버전: $SCRIPT_VERSION"
+if [ "$MODE" = "--diagnose" ]; then OUT="${BACKUP_DIR:-$PWD/3dworks-diagnose-$STAMP}"
+else OUT="${BACKUP_DIR:-$PWD/3dworks-backup-$STAMP}"; fi
 if [ -e "$OUT" ] && [ -n "$(ls -A "$OUT" 2>/dev/null)" ]; then
   echo "이미 있는 폴더입니다(기존 백업 보존을 위해 중단): $OUT"; exit 1
 fi
@@ -58,11 +62,40 @@ SUPABASE_DB_URL=$(printf '%s' "$SUPABASE_DB_URL" | nocr | tr -d ' ')
 PROJECT_URL=$(printf '%s' "$PROJECT_URL" | nocr | tr -d ' '); PROJECT_URL="${PROJECT_URL%/}"
 SUPABASE_SERVICE_KEY=$(printf '%s' "$SUPABASE_SERVICE_KEY" | nocr | tr -d ' ')
 
+# Storage 경로 URL 인코딩 (한글·공백·특수문자를 바이트 단위 %XX 로, '/' 는 유지)
+urlenc() {
+  local LC_ALL=C s="$1" i c out=""
+  for ((i = 0; i < ${#s}; i++)); do
+    c="${s:i:1}"
+    case "$c" in [A-Za-z0-9._~/-]) out+="$c" ;; *) out+=$(printf '%%%02X' "'$c") ;; esac
+  done
+  printf '%s' "$out"
+}
+# 표 이름: 소문자·숫자·밑줄만이면 따옴표 없이(Windows 명령줄 따옴표 처리 문제 회피), 아니면 따옴표
+qident() { if [[ "$1" =~ ^[a-z_][a-z0-9_]*$ ]]; then printf '%s' "$1"; else printf '"%s"' "${1//\"/\"\"}"; fi; }
+
 # psql 결과를 CR 없이 받는다
 Q() { psql "$SUPABASE_DB_URL" -X -q -v ON_ERROR_STOP=1 -t -A "$@" | nocr; }
 
 say "3D해결사 백업 요약 $STAMP"
+say "backup.sh 버전: $SCRIPT_VERSION"
 say "pg_dump 버전: $(pg_dump --version | nocr)"
+say "운영체제: $(uname -s 2>/dev/null || echo 알수없음)"
+# 이 PC 의 psql 이 줄 끝에 CR 을 붙이는지(Windows 프로그램이면 '예'), 붙여도 아래에서 모두 제거함
+if psql "$SUPABASE_DB_URL" -X -q -t -A -c "select 1" < /dev/null | grep -q $'\r'; then cr=예; else cr=아니오; fi
+say "psql 출력 CR(줄끝 \\r) 감지: $cr (감지되면 모두 제거하고 비교)"
+
+if [ "$MODE" = "--diagnose" ]; then
+  # 읽기 전용 진단: 덤프·다운로드 없이 도구와 출력 형식만 확인 (개인정보 없음)
+  for b in psql pg_dump pg_restore curl sort wc awk; do say "  $b: $(command -v "$b")"; done
+  say "  sort 동작: $(printf 'b\na\n' | sort | tr '\n' ' ')(기대: a b)"
+  say "  storage.objects: $(Q -c "select count(*) || '개, 크기 기록 ' || count(metadata->>'size') || '개, MD5 eTag ' || count(*) filter (where metadata->>'eTag' ~ '^\"?[0-9a-f]{32}\"?$') || '개' from storage.objects")"
+  say "  storage.buckets: $(Q -c "select count(*) from storage.buckets")개"
+  t=$(psql "$SUPABASE_DB_URL" -X -q -c "\\copy storage.buckets to stdout" < /dev/null | nocr | wc -l | tr -d ' ')
+  say "  \\copy 줄 수(storage.buckets): $t"
+  say "진단 끝. 이 요약 내용을 그대로 알려 주세요: $SUMMARY"
+  exit 0
+fi
 
 # ---------- 1. 대상 표 목록 ----------
 Q -c "select table_schema || '.' || table_name from information_schema.tables
@@ -90,7 +123,7 @@ while read -r t; do
   # 운영 DB: COPY 형식 전체 데이터 → 정렬 → 해시 (덤프와 같은 형식이라 그대로 비교 가능)
   # row_security=off: 권한 때문에 일부 행만 보이면 조용히 줄지 않고 오류가 나게 함
   if ! psql "$SUPABASE_DB_URL" -X -q -v ON_ERROR_STOP=1 -c "set row_security = off" \
-       -c "\\copy $sch.\"$tbl\" to stdout" < /dev/null | nocr | sort > "$TMP/live.rows"; then
+       -c "\\copy $(qident "$sch").$(qident "$tbl") to stdout" < /dev/null | nocr | sort > "$TMP/live.rows"; then
     say "  실패 $t: 운영 DB 데이터 읽기 오류"; fail=1; continue
   fi
   live_n=$(wc -l < "$TMP/live.rows" | tr -d ' '); live_h=$(sha256 < "$TMP/live.rows")
@@ -111,6 +144,11 @@ while read -r t; do
   else
     say "  실패 $t: 건수는 ${dump_n}건으로 같으나 내용 해시 불일치"; fail=1
   fi
+  if [ "$live_h" != "$dump_h" ]; then   # 진단: 어긋난 행 수만(내용은 남기지 않음)
+    only_live=$(comm -23 "$TMP/live.rows" "$TMP/dump.rows" | wc -l | tr -d ' ')
+    only_dump=$(comm -13 "$TMP/live.rows" "$TMP/dump.rows" | wc -l | tr -d ' ')
+    say "    진단: 운영에만 있는 행 $only_live, 덤프에만 있는 행 $only_dump"
+  fi
 done < "$TMP/tables"
 rm -f "$TMP/live.rows" "$TMP/dump.rows"
 
@@ -124,14 +162,18 @@ while IFS=$'\t' read -r bucket name size etag; do
   [ -z "$bucket" ] && continue
   total=$((total + 1))
   dest="$OUT/storage/$bucket/$name"; mkdir -p "$(dirname "$dest")"
-  enc=$(printf '%s' "$name" | sed -e 's/%/%25/g' -e 's/ /%20/g' -e 's/#/%23/g' -e 's/?/%3F/g' -e 's/+/%2B/g')
+  enc=$(urlenc "$name")
   if ! curl -sf -H "Authorization: Bearer $SUPABASE_SERVICE_KEY" -H "apikey: $SUPABASE_SERVICE_KEY" \
          "$PROJECT_URL/storage/v1/object/$bucket/$enc" -o "$dest" < /dev/null; then
     say "  실패 $bucket 파일 $total: 다운로드 오류"; fail=1; continue
   fi
   got=$(wc -c < "$dest" | tr -d ' ')
   if [ -z "$size" ]; then say "  실패 $bucket 파일 $total: Storage 에 크기 기록 없음"; fail=1; continue; fi
-  if [ "$got" != "$size" ]; then say "  실패 $bucket 파일 $total: 크기 기록 $size / 받은 파일 $got"; fail=1; continue; fi
+  if [[ ! "$size" =~ ^[0-9]+$ ]]; then say "  실패 $bucket 파일 $total: 크기 기록 형식 이상"; fail=1; continue; fi
+  if [ "$got" != "$size" ]; then
+    hint=""; head -c 1 "$dest" | grep -q '{' && hint=" (받은 내용이 오류 응답(JSON)으로 보임)"
+    say "  실패 $bucket 파일 $total: 크기 기록 $size / 받은 파일 $got$hint"; fail=1; continue
+  fi
   if [[ "$etag" =~ ^[0-9a-f]{32}$ ]]; then   # 단일 업로드 파일의 eTag 는 MD5
     if [ "$(md5file "$dest")" != "$etag" ]; then say "  실패 $bucket 파일 $total: MD5 불일치"; fail=1; continue; fi
     md5_checked=$((md5_checked + 1))
