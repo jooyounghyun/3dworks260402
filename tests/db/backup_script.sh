@@ -70,20 +70,48 @@ for b in psql pg_restore; do
   printf '#!/usr/bin/env bash\n"%s" "$@" | sed "s/\\$/\\r/"\nexit ${PIPESTATUS[0]}\n' "$real" > "$WORK/crlf/$b"
   chmod +x "$WORK/crlf/$b"
 done
+# Windows 흉내 2: 네이티브 psql·pg_dump·pg_restore 가 명령줄 인자를 CP949(한국어 ANSI 코드페이지)로 받는 상황
+mkdir -p "$WORK/cp949"
+for b in psql pg_dump pg_restore; do
+  real=$(command -v $b)
+  cat > "$WORK/cp949/$b" <<PY
+#!/usr/bin/env python3
+import os, sys
+real = "$real"
+args = [a.encode('cp949', errors='replace') for a in sys.argv[1:]]
+os.execv(real, [real.encode()] + args)
+PY
+  chmod +x "$WORK/cp949/$b"
+done
 check "CR 대체 프로그램 동작 확인" "$(PATH="$WORK/crlf:$PATH" psql "$URL" -X -t -A -c 'select 1' | od -c | head -1 | grep -c '\\r')" "1"
 
+# 이전 버전(9a59aee) 진단을 CP949 환경에서 돌리면 대표 PC 와 같은 0xb0 오류가 나는지 (재현)
+git -C "$ROOT" show 9a59aee:deploy/backup/backup.sh > "$WORK/old-backup.sh"
+env PATH="$WORK/cp949:$PATH" SUPABASE_DB_URL="$URL" SUPABASE_PROJECT_URL="http://127.0.0.1:$SPORT" SUPABASE_SERVICE_KEY="test-service-key" \
+  BACKUP_DIR="$WORK/old-diag" MIN_PG_DUMP=16 bash "$WORK/old-backup.sh" --diagnose > "$WORK/old-diag.log" 2>&1; old_rc=$?
+check "[재현] 이전 버전: CP949 인자로 0xb0 오류" "$(grep -c 'invalid byte sequence for encoding "UTF8": 0xb0' "$WORK/old-diag.log")" "1"
+check "[재현] 이전 버전: 오류에도 진단이 정상 종료(문제)" "$old_rc" "0"
+
 # 진단 모드: 덤프·다운로드 없이 읽기 전용 점검
-for mode in linux windows-crlf; do
-  pre=""; [ "$mode" = windows-crlf ] && pre="$WORK/crlf"
+for mode in linux windows-crlf windows-cp949; do
+  pre=""; [ "$mode" = windows-crlf ] && pre="$WORK/crlf"; [ "$mode" = windows-cp949 ] && pre="$WORK/cp949"
   run_backup "$WORK/diag-$mode" "$pre" "BACKUP_MODE_ARG=--diagnose" || { cat "$WORK/diag-$mode.log"; exit 1; }
 done
-check "[진단] CR 감지 (linux=아니오, windows=예)" \
-  "$(grep -h 'CR(줄끝' "$WORK"/diag-*/backup-summary.txt | grep -o '감지: [^ ]*' | tr '\n' ' ')" "감지: 아니오 감지: 예 "
+check "[진단] CR 감지 (linux=아니오, crlf=예, cp949=아니오)" \
+  "$(for m in linux windows-crlf windows-cp949; do grep -h 'CR(줄끝' "$WORK/diag-$m/backup-summary.txt" | grep -o '감지: [^ ]*'; done | tr '\n' ' ')" "감지: 아니오 감지: 예 감지: 아니오 "
+check "[진단] 세 환경 모두 '진단 결과: 정상', 실패 항목 0" "$(cat "$WORK"/diag-*/backup-summary.txt | grep -c '진단 결과: 정상')|$(cat "$WORK"/diag-*/backup-summary.txt | grep -c '실패' || true)" "3|0"
 check "[진단] 덤프·사진 파일을 만들지 않음" "$(find "$WORK"/diag-* -name '*.dump' -o -path '*storage/*' -type f | wc -l | tr -d ' ')" "0"
-check "[진단] storage.objects 기록 확인" "$(grep -c 'storage.objects: 2개, 크기 기록 2개, MD5 eTag 2개' "$WORK/diag-windows-crlf/backup-summary.txt")" "1"
+check "[진단] storage.objects 기록 확인(CP949)" "$(grep -c 'storage.objects 수/크기 기록/MD5 eTag: 2 / 2 / 2' "$WORK/diag-windows-cp949/backup-summary.txt")" "1"
+# SQL 오류가 나면 진단이 실패로 끝나야 함: storage 스키마가 없는 DB 로 진단
+psql "$URL" -X -q -c "create database nostorage" >/dev/null
+set +e
+env SUPABASE_DB_URL="postgresql://postgres@localhost:$PORT/nostorage" SUPABASE_PROJECT_URL="http://127.0.0.1:$SPORT" SUPABASE_SERVICE_KEY="k" \
+  BACKUP_DIR="$WORK/diag-err" MIN_PG_DUMP=16 bash "$ROOT/deploy/backup/backup.sh" --diagnose > "$WORK/diag-err.log" 2>&1; rc=$?
+set -e
+check "[진단] SQL 오류 시 '진단 결과: 실패' + 종료 코드 2" "$rc|$(grep -c '진단 결과: 실패' "$WORK/diag-err/backup-summary.txt")" "2|1"
 
-for mode in linux windows-crlf; do
-  OUTDIR="$WORK/out-$mode"; pre=""; [ "$mode" = windows-crlf ] && pre="$WORK/crlf"
+for mode in linux windows-crlf windows-cp949; do
+  OUTDIR="$WORK/out-$mode"; pre=""; [ "$mode" = windows-crlf ] && pre="$WORK/crlf"; [ "$mode" = windows-cp949 ] && pre="$WORK/cp949"
   run_backup "$OUTDIR" "$pre" || { cat "$OUTDIR.log"; exit 1; }
   S="$OUTDIR/backup-summary.txt"
   check "[$mode] 백업 검증 통과" "$(grep -c '결과: 백업 검증 통과' "$S")" "1"
@@ -98,7 +126,7 @@ done
 OUTDIR="$WORK/out-linux"
 check "사진 파일 내용 일치" "$(cat "$OUTDIR/storage/work-photos/u1/사진 1.jpg")" "hello world"
 # ---------- 복구 가능성: 덤프를 새 DB 에 복원해 표마다 건수·내용 비교 ----------
-for mode in linux windows-crlf; do
+for mode in linux windows-crlf windows-cp949; do
   db="restore_${mode//-/_}"
   psql "$URL" -X -q -c "create database $db" >/dev/null
   RURL="postgresql://postgres@localhost:$PORT/$db"
