@@ -60,11 +60,17 @@
           <button type="button" class="mypage-menu-item" id="myPageMyOffersMenuItem" data-mypage-target="MyOffers">
             <span>📨 내 지원 현황</span><span class="mypage-menu-arrow">›</span>
           </button>
+          <button type="button" class="mypage-menu-item" id="myPageInboxMenuItem" data-mypage-target="Inbox" style="display:none;">
+            <span>🔔 알림함 <span id="myPageInboxBadge" style="display:none; margin-left:4px; padding:0 7px; border-radius:999px; background:#ff6a3d; color:#fff; font-size:11px; font-weight:700;"></span></span><span class="mypage-menu-arrow">›</span>
+          </button>
           <button type="button" class="mypage-menu-item" data-mypage-target="History">
             <span>📋 내 요청 내역</span><span class="mypage-menu-arrow">›</span>
           </button>
           <button type="button" class="mypage-menu-item" data-mypage-target="Info">
             <span>✏️ 내 정보 수정</span><span class="mypage-menu-arrow">›</span>
+          </button>
+          <button type="button" class="mypage-menu-item" id="myPageSettleMenuItem" data-mypage-target="Settle" style="display:none;">
+            <span>💰 내 정산</span><span class="mypage-menu-arrow">›</span>
           </button>
           <button type="button" class="mypage-menu-item" id="myPageBankMenuItem" data-mypage-target="Bank">
             <span>🏦 정산 계좌 관리</span><span class="mypage-menu-arrow">›</span>
@@ -118,6 +124,26 @@
         <div style="text-align:center; margin-top:14px;">
           <button type="button" id="myPageDeleteAccountBtn" style="background:none; border:none; color:var(--ink-muted); font-size:12px; text-decoration:underline; cursor:pointer;">회원탈퇴</button>
         </div>
+      </div>
+
+      <!-- 알림함 -->
+      <div id="myPageInboxView" class="hidden">
+        <div class="modal-header">
+          <button type="button" class="mypage-back-btn" data-mypage-back>‹</button>
+          <h2>알림함</h2>
+          <button type="button" id="inboxReadAllBtn" style="border:none; background:none; color:#6c6f76; font-size:12px; cursor:pointer;">모두 읽음</button>
+        </div>
+        <div id="myPageInboxList" style="margin-top:5px;"></div>
+      </div>
+
+      <!-- 내 정산 (업체/작업자용) -->
+      <div id="myPageSettleView" class="hidden">
+        <div class="modal-header">
+          <button type="button" class="mypage-back-btn" data-mypage-back>‹</button>
+          <h2>내 정산</h2>
+          <span style="width:20px;"></span>
+        </div>
+        <div id="myPageSettleList" style="margin-top:5px;"></div>
       </div>
 
       <!-- 새 의뢰 둘러보기 (업체/작업자용) -->
@@ -392,16 +418,21 @@
     <div class="modal-content" style="max-width:480px; width:92%; height:80vh; max-height:640px; display:flex; flex-direction:column;">
       <div class="modal-header">
         <h2 id="chatModalTitle">문의 채팅</h2>
-        <button class="close-btn">&times;</button>
+        <span style="display:flex; gap:6px; align-items:center;">
+          <button type="button" id="chatBlockBtn" style="display:none; padding:4px 9px; font-size:11px; border-radius:6px; border:1px solid #c2410c; background:#fff; color:#c2410c; cursor:pointer;">차단</button>
+          <button class="close-btn">&times;</button>
+        </span>
       </div>
       <div id="chatMessages" style="flex:1; overflow-y:auto; display:flex; flex-direction:column; gap:8px; margin-bottom:12px; padding:10px; background:#f0ece2; border-radius:8px;"></div>
       <div class="modal-row" style="align-items:stretch; margin-bottom:0;">
+        <button type="button" id="chatAttachBtn" title="사진 보내기" style="display:none; width:auto; padding:0 12px; margin-right:6px; border-radius:8px; border:1px solid #ddd6c5; background:#fff; cursor:pointer;">📷</button>
+        <input type="file" id="chatPhotoInput" accept="image/jpeg,image/png,image/webp" style="display:none;">
         <div class="input-group" style="flex:1; margin-bottom:0 !important;">
           <input type="text" id="chatInput" placeholder="메시지를 입력하세요">
         </div>
         <button id="sendChatBtn" class="btn btn-primary" style="width:auto; padding:0 16px; margin-bottom:0;">전송</button>
       </div>
-      <p style="font-size:11px; color:#6c6f76; margin-top:10px;">담당자 확인 후 답변이 등록되면 여기에 표시됩니다.</p>
+      <p style="font-size:11px; color:#6c6f76; margin-top:10px;">새 메시지는 바로 표시됩니다. 계좌번호·주민번호 등 민감한 정보는 채팅으로 보내지 마세요.</p>
     </div>
   </div>
 

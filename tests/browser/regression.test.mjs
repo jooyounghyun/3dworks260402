@@ -510,3 +510,192 @@ test('[고정인건비] 의뢰인 제안 목록은 견적가 대신 공고 금�
   assert.ok(txt.includes('현재 조건 동의') && txt.includes('바뀐 조건 동의 대기'), txt);
   await context.close();
 });
+
+// ---------------- 알림함 · 내 정산 · 채팅 (남은 화면) ----------------
+const REQ_A = 'aaaaaaaa-1111-2222-3333-444444444444';
+test('[알림함] 안 읽은 수 표시, 누르면 읽음 처리 후 해당 요청으로 이동, 모두 읽음', async () => {
+  const { page, context } = await openPage('/', `
+    const session = ${JSON.stringify(CUSTOMER)};
+    const notes = [
+      { id: 'n1', kind: 'new_offer', title: '새 지원이 도착했습니다', body: '경기 지역 요청', link: '/#request=${REQ_A}', request_id: '${REQ_A}', created_at: '2026-12-25T01:00:00Z', read_at: null },
+      { id: 'n2', kind: 'chat', title: '새 메시지', body: '', link: '/#request=${REQ_A}', request_id: '${REQ_A}', created_at: '2026-12-24T01:00:00Z', read_at: '2026-12-24T02:00:00Z' }];
+    return { session, table: (q) => {
+      if (q.table === 'profiles' && q.single) return { data: { user_type: 'user' }, error: null };
+      if (q.table === 'notifications') return { data: q.filters.some((f) => f[0] === 'is') ? notes.filter((n) => !n.read_at) : notes, error: null };
+      if (q.table === 'work_requests' && q.single) return { data: { id: '${REQ_A}', user_id: 'cust-1', status: 'matched' }, error: null };
+    }, rpc: (fn) => fn === 'chat_rooms_state' ? { data: [{ request_id: '${REQ_A}', offer_id: null, my_role: 'customer', unread: 2, last_message_at: null, other_last_read_at: null }], error: null } : { data: 1, error: null } };`);
+  await page.waitForSelector('#headerUnreadBadge', { state: 'attached' });
+  await page.waitForFunction(() => document.getElementById('headerUnreadBadge').textContent === '3');
+  await page.click('#myPageBtn');
+  await page.waitForSelector('#myPageInboxMenuItem', { state: 'visible' });
+  assert.equal(await page.locator('#myPageInboxBadge').textContent(), '1');
+  await page.click('#myPageInboxMenuItem');
+  await page.waitForSelector('[data-inbox-id="n1"]');
+  assert.equal(await page.locator('.inbox-item').count(), 2);
+  await page.click('[data-inbox-id="n1"]');
+  await page.waitForFunction(() => window.__calls.some((c) => c.fn === 'mark_notifications_read'));
+  assert.deepEqual((await calls(page)).find((c) => c.fn === 'mark_notifications_read').args, { p_ids: ['n1'] });
+  await page.waitForSelector('#myPageHistoryView:not(.hidden)');
+  await page.click('[data-mypage-back]:visible');
+  await page.click('#myPageInboxMenuItem');
+  await page.click('#inboxReadAllBtn');
+  await page.waitForFunction(() => window.__calls.some((c) => c.fn === 'mark_notifications_read' && c.args.p_ids === null));
+  await context.close();
+});
+
+test('[알림함] 서버에 알림 기능이 없으면 메뉴를 숨긴다 · 외부 링크는 열지 않음', async () => {
+  const { page, context } = await openPage('/', `
+    const session = ${JSON.stringify(CUSTOMER)};
+    return { session, table: (q) => {
+      if (q.table === 'profiles' && q.single) return { data: { user_type: 'user' }, error: null };
+      if (q.table === 'notifications') return { data: null, error: { code: '42P01', message: 'no table' } };
+    }, rpc: () => ({ data: null, error: { code: 'PGRST202', message: 'x' } }) };`);
+  await page.click('#myPageBtn');
+  await page.waitForFunction(() => window.__calls.some((c) => c.table === 'notifications'));
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(await page.locator('#myPageInboxMenuItem').isVisible(), false);
+  await context.close();
+});
+
+test('[알림 링크] 푸시로 열린 /#request= 주소: 로그인 후 내 지원 현황으로 이동하고 주소를 정리', async () => {
+  const { page, context } = await openPage(`/#request=${REQ_A}`, `
+    const session = { user: { id: 'wk-1', user_metadata: {} }, access_token: 'x' };
+    return { session, table: (q) => {
+      if (q.table === 'profiles' && q.single) return { data: { user_type: 'worker' }, error: null };
+      if (q.table === 'work_requests' && q.single) return { data: { id: '${REQ_A}', user_id: 'cust-9', status: 'pending' }, error: null };
+      if (q.table === 'offers' && q.filters.some((f) => f[0] === 'limit')) return { data: [{ id: 'of-1' }], error: null };
+    }};`);
+  await page.waitForSelector('#myPageMyOffersView:not(.hidden)');
+  assert.equal(await page.evaluate(() => location.hash), '');
+  await context.close();
+});
+
+test('[내 정산] 서버 계산값만 표시, 보류 사유 표시, 일반 회원에겐 메뉴 없음', async () => {
+  const cfg = (type) => `
+    const session = { user: { id: 'wk-1', user_metadata: {} }, access_token: 'x' };
+    return { session, table: (q) => (q.table === 'profiles' && q.single) ? { data: { user_type: '${type}' }, error: null } : undefined,
+      rpc: (fn) => fn === 'my_settlements' ? { data: [
+        { settlement_id: 's1', request_id: 'r1', request_type: 'manpower', service_kind: 'manpower', status: 'scheduled', gross_amount: 320000, payee_fee: 0, payout_amount: 320000, hold_reason: null, payout_status: null, paid_out_at: null, created_at: '2026-12-24T00:00:00Z' },
+        { settlement_id: 's2', request_id: 'r2', request_type: 'demolition', service_kind: 'team', status: 'on_hold', gross_amount: 500000, payee_fee: 50000, payout_amount: 450000, hold_reason: '환불 요청 검토 중', payout_status: null, paid_out_at: null, created_at: '2026-12-23T00:00:00Z' }], error: null } : { data: [], error: null } };`;
+  let { page, context } = await openPage('/', cfg('worker'));
+  await page.click('#myPageBtn');
+  await page.waitForSelector('#myPageSettleMenuItem', { state: 'visible' });
+  await page.click('#myPageSettleMenuItem');
+  await page.waitForSelector('.settle-item');
+  const txt = await page.locator('#myPageSettleList').innerText();
+  assert.ok(txt.includes('320,000원') && txt.includes('작업 완료 대기'), txt);
+  assert.ok(txt.includes('보류 사유: 환불 요청 검토 중') && txt.includes('450,000원'), txt);
+  assert.ok(!(await calls(page)).some((c) => c.table === 'settlements'), '정산 표를 직접 읽지 않고 서버 함수만 사용');
+  await context.close();
+  ({ page, context } = await openPage('/', cfg('user')));
+  await page.click('#myPageBtn');
+  await page.waitForFunction(() => window.__calls.some((c) => c.table === 'profiles'));
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(await page.locator('#myPageSettleMenuItem').isVisible(), false);
+  await context.close();
+});
+
+const CHAT_CFG = (extra = '') => `
+  const session = ${JSON.stringify(CUSTOMER)};
+  const mk = (i, who) => ({ sender_id: who, sender_role: who === 'cust-1' ? 'customer' : 'company', content: '메시지 ' + i, attachment_path: null, client_msg_id: 'c' + i,
+    created_at: new Date(Date.UTC(2026, 11, 24, 0, i)).toISOString() });
+  const all = Array.from({ length: 60 }, (_, i) => mk(i, i % 2 ? 'comp-1' : 'cust-1'));
+  ${extra}
+  return { session, signed: 'data:image/gif;base64,R0lGODlhAQABAAAAACw=', table: (q) => {
+    if (q.table === 'profiles' && q.single) return { data: { user_type: 'user' }, error: null };
+    if (q.table === 'work_requests' && q.op === 'select' && !q.single)
+      return { data: [{ id: '${REQ_A}', request_type: 'demolition', status: 'pending', created_at: '2026-12-24T00:00:00Z', payload: {} }], error: null };
+    if (q.table === 'work_requests' && q.single) return { data: { status: 'pending' }, error: null };
+    if (q.table === 'offers' && q.op === 'select') return { data: [{ id: 'of-1', price: '850,000원', available_date: '', note: '', status: 'pending', company_id: 'comp-1' }], error: null };
+    if (q.table === 'messages' && q.op === 'select') {
+      const lt = q.filters.find((f) => f[0] === 'lt');
+      const rows = all.filter((m) => !lt || m.created_at < lt[2]).sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 50);
+      return { data: rows, error: null };
+    }
+  }, rpc: (fn) => fn === 'chat_rooms_state' ? { data: [{ request_id: '${REQ_A}', offer_id: 'of-1', my_role: 'customer', unread: 0, last_message_at: null, other_last_read_at: '2026-12-25T00:00:00Z' }], error: null } : { data: null, error: null } };`;
+
+async function openOfferChat(page) {
+  await page.click('#myPageBtn');
+  await page.waitForFunction(() => [...document.querySelectorAll('#myPageRequestHistory button')].some((b) => b.innerText === '받은 제안 보기'));
+  await page.evaluate(() => [...document.querySelectorAll('#myPageRequestHistory button')].find((b) => b.innerText === '받은 제안 보기').click());
+  await page.waitForSelector('[data-offer-chat="of-1"]');
+  await page.click('[data-offer-chat="of-1"]');
+  await page.waitForSelector('#chatModal:not(.hidden) .chat-msg');
+}
+
+test('[채팅] 최근 50개만 불러오고 "이전 메시지"로 더 보기, 읽음 표시, 실시간 수신·중복 제거', async () => {
+  const { page, context } = await openPage('/', CHAT_CFG());
+  await openOfferChat(page);
+  assert.equal(await page.locator('.chat-msg').count(), 50, '첫 화면은 최근 50개');
+  assert.ok(await page.locator('#chatLoadOlderBtn').isVisible());
+  await page.click('#chatLoadOlderBtn');
+  await page.waitForFunction(() => document.querySelectorAll('.chat-msg').length === 60);
+  assert.equal(await page.locator('#chatLoadOlderBtn').count(), 0, '더 없으면 버튼 숨김');
+  assert.equal(await page.locator('.chat-read-mark').count(), 1, '내 마지막 메시지에 읽음 표시');
+  const all = await calls(page);
+  assert.ok(all.some((c) => c.fn === 'mark_chat_read' && c.args.p_request === REQ_A && c.args.p_offer === 'of-1'));
+  const sub = all.find((c) => c.kind === 'subscribe');
+  assert.deepEqual(sub.filter, { event: 'INSERT', schema: 'public', table: 'messages', filter: 'request_id=eq.' + REQ_A });
+  // 실시간: 다른 방 메시지는 무시, 같은 메시지 두 번 와도 한 번만
+  const row = { request_id: REQ_A, offer_id: 'of-1', sender_id: 'comp-1', sender_role: 'company', content: '실시간 도착', attachment_path: null, client_msg_id: 'rt-1', created_at: '2026-12-25T03:00:00Z' };
+  await page.evaluate((r) => { window.__rtEmit(r); window.__rtEmit(r); window.__rtEmit(Object.assign({}, r, { offer_id: 'other', client_msg_id: 'rt-2', content: '다른 방' })); }, row);
+  await page.waitForFunction(() => document.getElementById('chatMessages').innerText.includes('실시간 도착'));
+  const text = await page.locator('#chatMessages').innerText();
+  assert.equal(text.split('실시간 도착').length - 1, 1);
+  assert.ok(!text.includes('다른 방'));
+  await context.close();
+});
+
+test('[채팅] 연결이 끊기면 다시 구독하고 놓친 메시지를 다시 불러온다 · 창을 닫으면 구독 해제', async () => {
+  const { page, context } = await openPage('/', CHAT_CFG());
+  await openOfferChat(page);
+  const before = (await calls(page)).filter((c) => c.table === 'messages' && c.op === 'select').length;
+  await page.evaluate(() => window.__rtStatus('CHANNEL_ERROR'));
+  await page.waitForFunction(() => window.__calls.filter((c) => c.kind === 'subscribe').length >= 2, null, { timeout: 5000 });
+  await page.waitForFunction((n) => window.__calls.filter((c) => c.table === 'messages' && c.op === 'select').length > n, before);
+  await page.click('#chatModal .close-btn');
+  await page.waitForFunction(() => window.__calls.some((c) => c.kind === 'removeChannel'));
+  await context.close();
+});
+
+test('[채팅] 사진은 비공개 저장소의 대화방 경로로 올리고, 신고·차단은 서버 함수로', async () => {
+  const { page, context } = await openPage('/', CHAT_CFG());
+  await openOfferChat(page);
+  await page.setInputFiles('#chatPhotoInput', { name: 'a.png', mimeType: 'image/png', buffer: Buffer.from([137, 80, 78, 71]) });
+  await page.waitForFunction(() => window.__calls.some((c) => c.table === 'messages' && c.op === 'insert'));
+  let all = await calls(page);
+  const up = all.find((c) => c.kind === 'upload');
+  assert.equal(up.bucket, 'chat-attachments');
+  assert.match(up.path, new RegExp('^' + REQ_A + '/of-1/[0-9a-f-]+\\.png$'));
+  const ins = all.find((c) => c.table === 'messages' && c.op === 'insert');
+  assert.equal(ins.payload.attachment_path, up.path);
+  assert.ok(ins.payload.client_msg_id, '중복 방지 id');
+  // 너무 큰 파일·다른 형식은 올리지 않음
+  await page.setInputFiles('#chatPhotoInput', { name: 'b.gif', mimeType: 'image/gif', buffer: Buffer.from([1]) });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal((await calls(page)).filter((c) => c.kind === 'upload').length, 1);
+  // 신고
+  await page.evaluate(() => { window.prompt = () => '사기 의심'; });
+  await page.locator('.chat-report-btn').last().click();
+  await page.waitForFunction(() => window.__calls.some((c) => c.fn === 'report_chat'));
+  const rep = (await calls(page)).find((c) => c.fn === 'report_chat');
+  assert.equal(rep.args.p_reported, 'comp-1'); assert.equal(rep.args.p_offer, 'of-1'); assert.equal(rep.args.p_reason, '사기 의심');
+  // 차단
+  assert.ok(await page.locator('#chatBlockBtn').isVisible());
+  await page.click('#chatBlockBtn');
+  await page.waitForFunction(() => window.__calls.some((c) => c.fn === 'block_chat_user'));
+  assert.deepEqual((await calls(page)).find((c) => c.fn === 'block_chat_user').args, { p_user: 'comp-1' });
+  await context.close();
+});
+
+test('[채팅] 서버에 새 기능이 없으면 예전 방식으로 조회하고 사진·차단 버튼을 숨긴다', async () => {
+  const { page, context } = await openPage('/', CHAT_CFG(`
+    const legacy = true;`).replace(`if (q.table === 'messages' && q.op === 'select') {`,
+    `if (q.table === 'messages' && q.op === 'select' && String(q.cols).includes('attachment_path')) return { data: null, error: { code: '42703', message: 'column does not exist' } };
+    if (q.table === 'messages' && q.op === 'select') {`));
+  await openOfferChat(page);
+  assert.equal(await page.locator('#chatAttachBtn').isVisible(), false);
+  assert.equal(await page.locator('#chatBlockBtn').isVisible(), false);
+  assert.equal(await page.locator('.chat-report-btn').count(), 0);
+  await context.close();
+});

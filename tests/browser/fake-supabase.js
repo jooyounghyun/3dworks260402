@@ -60,14 +60,24 @@
       updateUser: async () => ok({}),
     },
     storage: {
-      from: () => ({
-        upload: async () => ({ error: null }),
+      from: (bucket) => ({
+        upload: async (p, file, opts) => { calls.push({ kind: 'upload', bucket, path: p, contentType: opts && opts.contentType }); return { error: null }; },
         getPublicUrl: () => ({ data: { publicUrl: '' } }),
-        createSignedUrls: async () => ok([]),
+        createSignedUrls: async (paths) => ok(cfg.signed ? paths.map((x) => ({ path: x, signedUrl: cfg.signed })) : []),
       }),
     },
-    channel: () => ({ on() { return this; }, subscribe() { return this; } }),
-    removeChannel: () => {},
+    // 실시간 구독 흉내: 테스트가 window.__rtEmit(row) 로 새 메시지를 밀어 넣거나 __rtStatus('CHANNEL_ERROR') 로 끊김을 만든다
+    channel: (name) => {
+      const ch = { name, handlers: [], statusCb: null,
+        on(evt, filter, cb) { this.handlers.push({ evt, filter, cb }); return this; },
+        subscribe(cb) { this.statusCb = cb; calls.push({ kind: 'subscribe', name, filter: this.handlers[0] && this.handlers[0].filter });
+          setTimeout(() => cb && cb('SUBSCRIBED'), 0); return this; } };
+      window.__rtChannels = (window.__rtChannels || []).concat([ch]);
+      window.__rtEmit = (row) => { const c = window.__rtChannels[window.__rtChannels.length - 1]; c.handlers.forEach((h) => h.cb({ new: row })); };
+      window.__rtStatus = (st) => { const c = window.__rtChannels[window.__rtChannels.length - 1]; c.statusCb && c.statusCb(st); };
+      return ch;
+    },
+    removeChannel: (ch) => { calls.push({ kind: 'removeChannel', name: ch && ch.name }); },
   };
   window.supabase = { createClient: () => client };
 })();

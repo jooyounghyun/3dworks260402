@@ -162,6 +162,7 @@ document.addEventListener('DOMContentLoaded', () => {
             <circle cx="12" cy="8" r="4"></circle>
             <path d="M4 20c0-4 3.5-6 8-6s8 2 8 6"></path>
           </svg>
+          <span id="headerUnreadBadge" style="display:none; margin-left:2px; min-width:16px; height:16px; padding:0 4px; border-radius:999px; background:#ff6a3d; color:#fff; font-size:10px; font-weight:700; line-height:16px; text-align:center;"></span>
         </a>
         <a href="#" id="logoutBtn">로그아웃</a>
       `;
@@ -172,6 +173,8 @@ document.addEventListener('DOMContentLoaded', () => {
           openMyPageModal();
         };
       }
+      refreshUnreadBadges();
+      handleDeepLink();
       const logoutBtn = document.getElementById('logoutBtn');
       if (logoutBtn) {
         logoutBtn.onclick = async (e) => {
@@ -970,6 +973,7 @@ document.addEventListener('DOMContentLoaded', () => {
       chatBtn.innerText = '채팅하기';
       chatBtn.style.cssText = 'padding:6px 12px; font-size:12px; border-radius:6px; border:1px solid #1d3557; background:#ffffff; color:#1d3557; cursor:pointer; flex-shrink:0;';
       chatBtn.onclick = () => openChatModal(r.id, null, 'customer');
+      chatBtn.dataset.chatRoom = r.id + '|';
       const actions = document.createElement('div');
       actions.style.cssText = 'display:flex; flex-direction:column; gap:6px;';
       actions.appendChild(chatBtn);
@@ -1381,6 +1385,7 @@ document.addEventListener('DOMContentLoaded', () => {
         chatBtn.innerText = '고객과 채팅하기';
         chatBtn.style.cssText = 'width:100%; margin-top:10px; padding:9px; border-radius:8px; border:1px solid #1d3557; background:#fff; color:#1d3557; font-weight:700; font-size:12.5px; cursor:pointer;';
         chatBtn.onclick = () => openChatModal(o.request_id, o.id, 'company', '고객과 채팅');
+        chatBtn.dataset.chatRoom = o.request_id + '|' + o.id;
         card.appendChild(chatBtn);
       }
       if (o.status === 'selected') {
@@ -1731,7 +1736,7 @@ document.addEventListener('DOMContentLoaded', () => {
         </div>
         <div style="display:flex; gap:8px; margin-top:12px;">
           <button type="button" data-company-detail="${o.company_id}" style="flex:1; padding:10px; border-radius:8px; border:1px solid #6c6f76; background:#fff; color:#23262b; font-weight:700; font-size:12.5px; cursor:pointer;">상세 정보</button>
-          <button type="button" data-offer-chat="${o.id}" style="flex:1; padding:10px; border-radius:8px; border:1px solid #1d3557; background:#fff; color:#1d3557; font-weight:700; font-size:12.5px; cursor:pointer;">채팅하기</button>
+          <button type="button" data-offer-chat="${o.id}" data-chat-room="${requestId}|${o.id}" style="flex:1; padding:10px; border-radius:8px; border:1px solid #1d3557; background:#fff; color:#1d3557; font-weight:700; font-size:12.5px; cursor:pointer;">채팅하기</button>
           ${(!isSelected && isOpen) ? `<button type="button" data-choose-offer="${o.id}" style="flex:1; padding:10px; border-radius:8px; border:none; background:#ff6a3d; color:#fff; font-weight:700; font-size:12.5px; cursor:pointer;">선택하기</button>` : ''}
         </div>
       `;
@@ -2069,41 +2074,239 @@ document.addEventListener('DOMContentLoaded', () => {
   let currentChatRequestId = null;
   let currentChatOfferId = null;
   let currentChatSenderRole = 'customer';
+  // 채팅 상태: 메시지 목록(중복 제거), 이전 메시지 페이지, 실시간 구독, 재연결
+  const CHAT_PAGE = 50;
+  let chatMsgs = [];
+  let chatHasOlder = false;
+  let chatMyId = null;
+  let chatChannel = null;
+  let chatRetryTimer = null;
+  let chatRetryCount = 0;
+  let chatFeatures = true;   // 서버에 새 열·함수가 있으면 true (없으면 예전 방식)
+  let chatOtherReadAt = null;
+  const chatPhotoUrls = {};
 
   // requestId: 대화 대상 요청, offerId: null이면 고객↔사장님 대화, 있으면 고객↔업체 대화
-  // senderRole: 지금 채팅창을 여는 '나'의 역할 ('customer' 또는 'company')
+  // senderRole: 지금 채팅창을 여는 '나'의 역할 ('customer' 또는 'company') — 표시용. 실제 역할은 서버가 정함.
   async function openChatModal(requestId, offerId, senderRole, title) {
     currentChatRequestId = requestId;
     currentChatOfferId = offerId || null;
     currentChatSenderRole = senderRole || 'customer';
+    chatMsgs = [];
+    chatHasOlder = false;
+    chatOtherReadAt = null;
     const titleEl = document.getElementById('chatModalTitle');
     if (titleEl) titleEl.innerText = title || (offerId ? '업체와 채팅' : '문의 채팅');
     closeAllModals();
     chatModal.classList.remove('hidden');
+    const { data: { session } } = await supabaseClient.auth.getSession();
+    chatMyId = session ? session.user.id : null;
     await loadChatMessages();
+    subscribeChat();
+  }
+
+  function chatMsgKey(m) { return m.client_msg_id || (m.sender_id || m.sender_role) + '|' + m.created_at; }
+  function mergeChatMsgs(list) {
+    const seen = new Map(chatMsgs.map(m => [chatMsgKey(m), m]));
+    (list || []).forEach(m => seen.set(chatMsgKey(m), m));
+    chatMsgs = Array.from(seen.values()).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+  }
+  function chatQuery(cols) {
+    let q = supabaseClient.from('messages').select(cols).eq('request_id', currentChatRequestId);
+    return currentChatOfferId ? q.eq('offer_id', currentChatOfferId) : q.is('offer_id', null);
+  }
+  // before: 이 시각 이전 메시지(이전 페이지). 없으면 최근 메시지.
+  async function fetchChatPage(before) {
+    let q = chatQuery('sender_id, sender_role, content, attachment_path, client_msg_id, created_at');
+    if (before) q = q.lt('created_at', before);
+    let { data, error } = await q.order('created_at', { ascending: false }).limit(CHAT_PAGE);
+    if (error) { // 서버에 새 열이 없음 → 예전 방식(전체 조회)
+      chatFeatures = false;
+      ({ data } = await chatQuery('sender_role, content, created_at').order('created_at', { ascending: true }));
+      return { rows: data || [], older: false };
+    }
+    chatFeatures = true;
+    return { rows: (data || []).slice().reverse(), older: (data || []).length === CHAT_PAGE };
   }
 
   async function loadChatMessages() {
     if (!currentChatRequestId) return;
-    let query = supabaseClient
-      .from('messages')
-      .select('sender_role, content, created_at')
-      .eq('request_id', currentChatRequestId);
-    query = currentChatOfferId ? query.eq('offer_id', currentChatOfferId) : query.is('offer_id', null);
-    const { data: msgs } = await query.order('created_at', { ascending: true });
-    // 읽음 표시 (서버 기능이 없으면 조용히 무시)
-    supabaseClient.rpc('mark_chat_read', { p_request: currentChatRequestId, p_offer: currentChatOfferId }).then(() => {}, () => {});
+    const { rows, older } = await fetchChatPage(null);
+    mergeChatMsgs(rows);
+    if (!chatMsgs.length || rows.length) chatHasOlder = chatHasOlder || older;
+    await markChatReadAndState();
+    renderChatMessages(true);
+  }
+  async function loadOlderChat() {
+    if (!chatMsgs.length) return;
+    const box = document.getElementById('chatMessages');
+    const prevHeight = box ? box.scrollHeight : 0;
+    const { rows, older } = await fetchChatPage(chatMsgs[0].created_at);
+    mergeChatMsgs(rows);
+    chatHasOlder = older;
+    renderChatMessages(false);
+    if (box) box.scrollTop = box.scrollHeight - prevHeight;
+  }
+  // 읽음 처리 + 상대방이 마지막으로 읽은 시각(내 메시지의 "읽음" 표시용)
+  async function markChatReadAndState() {
+    if (!chatFeatures) return;
+    try { await supabaseClient.rpc('mark_chat_read', { p_request: currentChatRequestId, p_offer: currentChatOfferId }); } catch (e) { /* 무시 */ }
+    try {
+      const { data } = await supabaseClient.rpc('chat_rooms_state');
+      const room = (data || []).find(r => r.request_id === currentChatRequestId && (r.offer_id || null) === currentChatOfferId);
+      chatOtherReadAt = room ? room.other_last_read_at : null;
+    } catch (e) { /* 무시 */ }
+    refreshUnreadBadges();
+  }
+
+  async function chatPhotoUrl(path) {
+    if (chatPhotoUrls[path]) return chatPhotoUrls[path];
+    const { data } = await supabaseClient.storage.from('chat-attachments').createSignedUrls([path], 3600);
+    const url = data && data[0] && data[0].signedUrl;
+    if (url) chatPhotoUrls[path] = url;
+    return url;
+  }
+
+  function renderChatMessages(toBottom) {
     const box = document.getElementById('chatMessages');
     if (!box) return;
     box.innerHTML = '';
-    (msgs || []).forEach(m => {
-      const isMe = m.sender_role === currentChatSenderRole;
+    if (chatHasOlder) {
+      const more = document.createElement('button');
+      more.type = 'button';
+      more.id = 'chatLoadOlderBtn';
+      more.innerText = '이전 메시지 더 보기';
+      more.style.cssText = 'align-self:center; padding:5px 12px; font-size:12px; border-radius:999px; border:1px solid #ddd6c5; background:#fff; color:#6c6f76; cursor:pointer;';
+      more.onclick = loadOlderChat;
+      box.appendChild(more);
+    }
+    let lastMine = null;
+    chatMsgs.forEach(m => {
+      const isMe = m.sender_id ? m.sender_id === chatMyId : m.sender_role === currentChatSenderRole;
+      const wrap = document.createElement('div');
+      wrap.className = 'chat-msg';
+      wrap.style.cssText = `align-self:${isMe ? 'flex-end' : 'flex-start'}; max-width:78%; display:flex; flex-direction:column; align-items:${isMe ? 'flex-end' : 'flex-start'};`;
       const bubble = document.createElement('div');
-      bubble.style.cssText = `align-self:${isMe ? 'flex-end' : 'flex-start'}; background:${isMe ? '#ff6a3d' : '#ffffff'}; color:${isMe ? '#ffffff' : '#23262b'}; padding:8px 12px; border-radius:10px; max-width:78%; font-size:13px; border:1px solid #ddd6c5; word-break:break-word;`;
-      bubble.innerText = m.content;
-      box.appendChild(bubble);
+      bubble.style.cssText = `background:${isMe ? '#ff6a3d' : '#ffffff'}; color:${isMe ? '#ffffff' : '#23262b'}; padding:8px 12px; border-radius:10px; font-size:13px; border:1px solid #ddd6c5; word-break:break-word;`;
+      if (m.content && !(m.attachment_path && m.content === '(사진)')) {
+        const t = document.createElement('div'); t.innerText = m.content; bubble.appendChild(t);
+      }
+      if (m.attachment_path) {
+        const img = document.createElement('img');
+        img.alt = '첨부 사진';
+        img.className = 'chat-photo';
+        img.style.cssText = 'display:block; max-width:200px; max-height:200px; border-radius:8px; margin-top:4px; cursor:zoom-in; background:#eee;';
+        chatPhotoUrl(m.attachment_path).then(u => { if (u) { img.src = u; img.onclick = () => window.openLightbox(u); } });
+        bubble.appendChild(img);
+      }
+      wrap.appendChild(bubble);
+      const meta = document.createElement('div');
+      meta.style.cssText = 'font-size:10.5px; color:#6c6f76; margin-top:2px; display:flex; gap:6px;';
+      meta.innerHTML = `<span>${new Date(m.created_at).toLocaleTimeString('ko-KR', { hour: '2-digit', minute: '2-digit' })}</span>`;
+      if (!isMe && chatFeatures && m.sender_id) {
+        const rep = document.createElement('button');
+        rep.type = 'button';
+        rep.className = 'chat-report-btn';
+        rep.innerText = '신고';
+        rep.style.cssText = 'border:none; background:none; color:#9a9da3; font-size:10.5px; padding:0; cursor:pointer; text-decoration:underline;';
+        rep.onclick = () => reportChatMessage(m);
+        meta.appendChild(rep);
+      }
+      wrap.appendChild(meta);
+      if (isMe) lastMine = { meta, m };
+      box.appendChild(wrap);
     });
-    box.scrollTop = box.scrollHeight;
+    if (lastMine && chatOtherReadAt && String(chatOtherReadAt) >= String(lastMine.m.created_at)) {
+      const r = document.createElement('span'); r.className = 'chat-read-mark'; r.innerText = '읽음'; lastMine.meta.appendChild(r);
+    }
+    const blockBtn = document.getElementById('chatBlockBtn');
+    if (blockBtn) blockBtn.style.display = (chatFeatures && chatOtherUserId()) ? '' : 'none';
+    const attachBtn = document.getElementById('chatAttachBtn');
+    if (attachBtn) attachBtn.style.display = chatFeatures ? '' : 'none';
+    if (toBottom) box.scrollTop = box.scrollHeight;
+  }
+
+  function chatOtherUserId() {
+    const other = chatMsgs.slice().reverse().find(m => m.sender_id && m.sender_id !== chatMyId && m.sender_role !== 'admin');
+    return other ? other.sender_id : null;
+  }
+
+  async function reportChatMessage(m) {
+    const reason = window.prompt('신고 사유를 입력해주세요 (욕설, 사기 의심, 개인정보 요구 등)', '');
+    if (reason === null) return;
+    if (reason.trim().length < 2) { alert('신고 사유를 입력해주세요.'); return; }
+    const { error } = await supabaseClient.rpc('report_chat', {
+      p_request: currentChatRequestId, p_offer: currentChatOfferId, p_reported: m.sender_id, p_message_created_at: m.created_at, p_reason: reason.trim()
+    });
+    if (error) { alert('신고 접수에 실패했습니다: ' + error.message); return; }
+    alert('신고가 접수되었습니다. 관리자가 확인합니다.');
+  }
+
+  async function blockChatOther() {
+    const other = chatOtherUserId();
+    if (!other) return;
+    if (!window.confirm('상대방을 차단할까요? 차단하면 상대방이 나에게 메시지를 보낼 수 없습니다.')) return;
+    const { error } = await supabaseClient.rpc('block_chat_user', { p_user: other });
+    if (error) { alert('차단에 실패했습니다: ' + error.message); return; }
+    alert('차단했습니다.');
+  }
+
+  // 실시간 수신 (끊기면 점점 긴 간격으로 다시 연결하고, 놓친 메시지는 다시 불러옴)
+  function unsubscribeChat() {
+    if (chatRetryTimer) { clearTimeout(chatRetryTimer); chatRetryTimer = null; }
+    if (chatChannel) { try { supabaseClient.removeChannel(chatChannel); } catch (e) { /* 무시 */ } chatChannel = null; }
+  }
+  function subscribeChat() {
+    unsubscribeChat();
+    if (!currentChatRequestId || typeof supabaseClient.channel !== 'function') return;
+    const req = currentChatRequestId, offer = currentChatOfferId;
+    chatChannel = supabaseClient.channel('chat-' + req + '-' + (offer || 'admin'))
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: 'request_id=eq.' + req }, (payload) => {
+        const m = payload && payload.new;
+        if (!m || req !== currentChatRequestId || (m.offer_id || null) !== currentChatOfferId) return;
+        mergeChatMsgs([m]);
+        renderChatMessages(true);
+        if (!chatModal.classList.contains('hidden')) markChatReadAndState().then(() => renderChatMessages(false));
+      })
+      .subscribe((status) => {
+        if (status === 'SUBSCRIBED') {
+          if (chatRetryCount > 0) loadChatMessages(); // 끊겼던 동안 온 메시지
+          chatRetryCount = 0;
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          if (chatModal.classList.contains('hidden') || req !== currentChatRequestId) return;
+          const delay = Math.min(30000, 1000 * Math.pow(2, chatRetryCount++));
+          chatRetryTimer = setTimeout(() => { if (req === currentChatRequestId) subscribeChat(); }, delay);
+        }
+      });
+  }
+  // 앱으로 돌아왔을 때(모바일) 놓친 메시지 다시 불러오기
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && chatModal && !chatModal.classList.contains('hidden') && currentChatRequestId) loadChatMessages();
+  });
+  if (chatModal) {
+    new MutationObserver(() => { if (chatModal.classList.contains('hidden')) unsubscribeChat(); })
+      .observe(chatModal, { attributes: true, attributeFilter: ['class'] });
+  }
+
+  function newClientMsgId() {
+    return (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2);
+  }
+  // 보낸 사람·역할은 서버가 다시 정함. client_msg_id 로 재전송 시 중복 저장 방지.
+  async function insertChatRow(extra) {
+    const row = Object.assign({
+      request_id: currentChatRequestId,
+      offer_id: currentChatOfferId,
+      sender_id: chatMyId,
+      sender_role: currentChatSenderRole,
+      client_msg_id: newClientMsgId()
+    }, extra);
+    let { error } = await supabaseClient.from('messages').insert(row);
+    if (error && error.code === '23505') error = null; // 같은 메시지가 이미 저장됨
+    if (error && error.code === 'PGRST204') { // 서버에 새 열이 아직 없음 → 예전 방식
+      delete row.client_msg_id;
+      ({ error } = await supabaseClient.from('messages').insert(row));
+    }
+    return { error, row };
   }
 
   async function sendChatMessage() {
@@ -2111,25 +2314,25 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!input) return;
     const text = input.value.trim();
     if (!text || !currentChatRequestId) return;
-    const { data: { session } } = await supabaseClient.auth.getSession();
-    if (!session) return;
-    // 보낸 사람·역할은 서버가 다시 정함. client_msg_id 로 재전송 시 중복 저장 방지.
-    const row = {
-      request_id: currentChatRequestId,
-      offer_id: currentChatOfferId,
-      sender_id: session.user.id,
-      sender_role: currentChatSenderRole,
-      content: text,
-      client_msg_id: (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2)
-    };
-    let { error } = await supabaseClient.from('messages').insert(row);
-    if (error && error.code === '23505') error = null; // 같은 메시지가 이미 저장됨
-    if (error && error.code === 'PGRST204') { // 서버에 새 열이 아직 없음 → 예전 방식
-      delete row.client_msg_id;
-      ({ error } = await supabaseClient.from('messages').insert(row));
-    }
+    if (!chatMyId) return;
+    const { error } = await insertChatRow({ content: text });
     if (error) { alert('메시지 전송에 실패했습니다: ' + error.message); return; }
     input.value = '';
+    loadChatMessages();
+  }
+
+  // 사진 첨부: 비공개 저장소(chat-attachments)에 올리고, 대화 참여자만 임시 주소로 볼 수 있음
+  const CHAT_PHOTO_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
+  async function sendChatPhoto(file) {
+    if (!file || !currentChatRequestId || !chatMyId) return;
+    const ext = CHAT_PHOTO_TYPES[file.type];
+    if (!ext) { alert('사진은 JPG, PNG, WEBP만 보낼 수 있어요.'); return; }
+    if (file.size > 5 * 1024 * 1024) { alert('사진은 5MB 이하만 보낼 수 있어요.'); return; }
+    const path = currentChatRequestId + '/' + (currentChatOfferId || 'admin') + '/' + newClientMsgId() + '.' + ext;
+    const { error: upErr } = await supabaseClient.storage.from('chat-attachments').upload(path, file, { contentType: file.type, upsert: false });
+    if (upErr) { alert('사진 올리기에 실패했습니다: ' + upErr.message); return; }
+    const { error } = await insertChatRow({ content: '(사진)', attachment_path: path });
+    if (error) { alert('사진 전송에 실패했습니다: ' + error.message); return; }
     loadChatMessages();
   }
 
@@ -2141,12 +2344,150 @@ document.addEventListener('DOMContentLoaded', () => {
       if (e.key === 'Enter') { e.preventDefault(); sendChatMessage(); }
     });
   }
+  const chatPhotoInput = document.getElementById('chatPhotoInput');
+  const chatAttachBtn = document.getElementById('chatAttachBtn');
+  if (chatAttachBtn && chatPhotoInput) {
+    chatAttachBtn.onclick = () => chatPhotoInput.click();
+    chatPhotoInput.onchange = async () => {
+      const f = chatPhotoInput.files && chatPhotoInput.files[0];
+      chatPhotoInput.value = '';
+      await sendChatPhoto(f);
+    };
+  }
+  const chatBlockBtn = document.getElementById('chatBlockBtn');
+  if (chatBlockBtn) chatBlockBtn.onclick = blockChatOther;
 
   function showMyPageView(name) {
-    ['Home', 'History', 'Info', 'Bank', 'Support', 'Browse', 'MyOffers', 'Offers'].forEach(v => {
+    ['Home', 'History', 'Info', 'Bank', 'Support', 'Browse', 'MyOffers', 'Offers', 'Inbox', 'Settle'].forEach(v => {
       const el = document.getElementById('myPage' + v + 'View');
       if (el) el.classList.toggle('hidden', v !== name);
     });
+    if (name === 'Inbox') renderInbox();
+    if (name === 'Settle') renderMySettlements();
+    if (name === 'History' || name === 'MyOffers' || name === 'Offers') setTimeout(refreshUnreadBadges, 300);
+  }
+
+  // ===== 알림함 · 안 읽은 표시 =====
+  // 알림 목록은 서버(notifications)가 만든 것만 보여줌. 서버에 기능이 없으면 메뉴를 숨김.
+  let inboxAvailable = false;
+  function setBadge(el, n) {
+    if (!el) return;
+    el.textContent = n > 99 ? '99+' : String(n);
+    el.style.display = n > 0 ? 'inline-block' : 'none';
+  }
+  async function refreshUnreadBadges() {
+    if (!window.supabaseClient) return;
+    const { data: { session } } = await supabaseClient.auth.getSession();
+    if (!session) return;
+    let notifUnread = 0, chatUnread = 0;
+    const { data: unread, error } = await supabaseClient.from('notifications').select('id').is('read_at', null).limit(100);
+    inboxAvailable = !error;
+    const inboxItem = document.getElementById('myPageInboxMenuItem');
+    if (inboxItem) inboxItem.style.display = inboxAvailable ? 'flex' : 'none';
+    if (!error) notifUnread = (unread || []).length;
+    const { data: rooms, error: roomErr } = await supabaseClient.rpc('chat_rooms_state');
+    const roomMap = {};
+    if (!roomErr && Array.isArray(rooms)) rooms.forEach(r => { roomMap[r.request_id + '|' + (r.offer_id || '')] = r.unread || 0; chatUnread += r.unread || 0; });
+    setBadge(document.getElementById('myPageInboxBadge'), notifUnread);
+    setBadge(document.getElementById('headerUnreadBadge'), notifUnread + chatUnread);
+    document.querySelectorAll('[data-chat-room]').forEach(btn => {
+      let b = btn.querySelector('.chat-unread');
+      const n = roomMap[btn.dataset.chatRoom] || 0;
+      if (!b && n > 0) {
+        b = document.createElement('span');
+        b.className = 'chat-unread';
+        b.style.cssText = 'margin-left:5px; padding:0 6px; border-radius:999px; background:#ff6a3d; color:#fff; font-size:10.5px; font-weight:700;';
+        btn.appendChild(b);
+      }
+      if (b) { b.textContent = String(n); b.style.display = n > 0 ? 'inline-block' : 'none'; }
+    });
+  }
+  setInterval(() => { if (document.visibilityState === 'visible') refreshUnreadBadges(); }, 60000);
+
+  async function renderInbox() {
+    const box = document.getElementById('myPageInboxList');
+    if (!box) return;
+    box.innerHTML = '<p style="font-size:13px; color:#6c6f76;">불러오는 중...</p>';
+    const { data, error } = await supabaseClient.from('notifications')
+      .select('id, kind, title, body, link, request_id, created_at, read_at').order('created_at', { ascending: false }).limit(50);
+    if (error) { box.innerHTML = '<p style="font-size:13px; color:#6c6f76;">알림함은 준비 중입니다.</p>'; return; }
+    if (!data || !data.length) { box.innerHTML = '<p style="font-size:13px; color:#6c6f76;">받은 알림이 없습니다.</p>'; return; }
+    box.innerHTML = data.map(n => `<button type="button" class="inbox-item" data-inbox-id="${n.id}" style="display:block; width:100%; text-align:left; border:1px solid #ddd6c5; border-radius:10px; padding:11px 12px; margin-bottom:8px; background:${n.read_at ? '#fff' : '#fff6f1'}; cursor:pointer;">
+        <div style="display:flex; justify-content:space-between; gap:8px;"><b style="font-size:13px; color:#23262b;">${n.read_at ? '' : '● '}${esc(n.title)}</b><span style="font-size:11px; color:#6c6f76;">${timeAgo(n.created_at)}</span></div>
+        ${n.body ? `<div style="font-size:12px; color:#6c6f76; margin-top:3px;">${esc(n.body)}</div>` : ''}
+      </button>`).join('');
+    box.querySelectorAll('[data-inbox-id]').forEach(btn => btn.addEventListener('click', async () => {
+      const n = data.find(x => x.id === btn.dataset.inboxId);
+      if (!n) return;
+      if (!n.read_at) await supabaseClient.rpc('mark_notifications_read', { p_ids: [n.id] });
+      refreshUnreadBadges();
+      if (n.link) openDeepLink(n.link);
+    }));
+  }
+  const inboxReadAllBtn = document.getElementById('inboxReadAllBtn');
+  if (inboxReadAllBtn) inboxReadAllBtn.onclick = async () => {
+    const { error } = await supabaseClient.rpc('mark_notifications_read', { p_ids: null });
+    if (error) { alert('처리에 실패했습니다.'); return; }
+    refreshUnreadBadges();
+    renderInbox();
+  };
+
+  // 알림·푸시 링크 열기: /#request=<id> → 내 요청이면 받은 제안·내역, 아니면 내 지원 현황 / 둘러보기
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  async function openDeepLink(link) {
+    let url;
+    try { url = new URL(link, window.location.origin); } catch (e) { return; }
+    if (url.origin !== window.location.origin) return; // 외부 주소는 열지 않음
+    if (/admin\.html$/.test(url.pathname)) { window.location.href = url.pathname + url.hash; return; }
+    const m = /^#request=(.+)$/.exec(url.hash || '');
+    if (!m || !UUID_RE.test(m[1])) { await openMyPageModal(); return; }
+    const requestId = m[1];
+    await openMyPageModal();
+    const { data: { session } } = await supabaseClient.auth.getSession();
+    if (!session) return;
+    const { data: req } = await supabaseClient.from('work_requests').select('id, user_id, status').eq('id', requestId).maybeSingle();
+    if (req && req.user_id === session.user.id) {
+      if (req.status === 'pending') { await openOffersView(requestId); return; }
+      showMyPageView('History');
+      await renderMyPageRequestHistory(session.user.id);
+      return;
+    }
+    const { data: mine } = await supabaseClient.from('offers').select('id').eq('request_id', requestId).eq('company_id', session.user.id).limit(1);
+    showMyPageView((mine && mine.length) ? 'MyOffers' : 'Browse');
+  }
+  let deepLinkHandled = false;
+  async function handleDeepLink() {
+    if (deepLinkHandled) return;
+    const h = window.location.hash || '';
+    if (!/^#request=/.test(h)) return;
+    deepLinkHandled = true;
+    history.replaceState(null, '', window.location.pathname + window.location.search);
+    await openDeepLink('/' + h);
+  }
+
+  // ===== 내 정산 (업체·작업자) =====
+  // 서버(my_settlements)가 계산한 값만 표시. 실제 지급(송금)은 별도 승인 전까지 잠금.
+  const SETTLE_STATUS_LABELS = { scheduled: '작업 완료 대기', ready: '지급 대기', on_hold: '보류', paid_out: '지급 완료', cancelled: '취소' };
+  async function renderMySettlements() {
+    const box = document.getElementById('myPageSettleList');
+    if (!box) return;
+    box.innerHTML = '<p style="font-size:13px; color:#6c6f76;">불러오는 중...</p>';
+    const { data, error } = await supabaseClient.rpc('my_settlements');
+    if (error) { box.innerHTML = '<p style="font-size:13px; color:#6c6f76;">정산 조회는 준비 중입니다.</p>'; return; }
+    if (!data || !data.length) { box.innerHTML = '<p style="font-size:13px; color:#6c6f76;">아직 정산 내역이 없습니다.</p>'; return; }
+    const sum = st => data.filter(x => x.status === st).reduce((a, x) => a + (x.payout_amount || 0), 0);
+    box.innerHTML = `<div style="display:grid; grid-template-columns:repeat(3,1fr); gap:6px; margin-bottom:10px; font-size:11.5px; text-align:center;">
+        <div style="background:#f0ece2; border-radius:8px; padding:8px;">작업 완료 대기<br><b>${formatWon(sum('scheduled'))}</b></div>
+        <div style="background:#f0ece2; border-radius:8px; padding:8px;">지급 대기<br><b>${formatWon(sum('ready'))}</b></div>
+        <div style="background:#f0ece2; border-radius:8px; padding:8px;">지급 완료<br><b>${formatWon(sum('paid_out'))}</b></div>
+      </div>
+      <p style="font-size:11px; color:#6c6f76; margin:0 0 8px;">결제 금액 기준으로 서버가 계산한 값입니다. 실제 지급은 운영 승인 후 진행됩니다.</p>`
+      + data.map(x => `<div class="settle-item" style="border:1px solid #ddd6c5; border-radius:10px; padding:11px 12px; margin-bottom:8px; background:#fff; font-size:12.5px;">
+        <div style="display:flex; justify-content:space-between;"><b>${esc(REQUEST_TYPE_LABELS[x.request_type] || x.request_type || '')}</b><span style="color:${x.status === 'on_hold' ? '#c2410c' : '#1d3557'}; font-weight:700;">${esc(SETTLE_STATUS_LABELS[x.status] || x.status)}</span></div>
+        <div style="color:#6c6f76; margin-top:4px;">금액 ${formatWon(x.gross_amount)}${x.payee_fee ? ' − 수수료 ' + formatWon(x.payee_fee) : ''} = <b style="color:#23262b;">${formatWon(x.payout_amount)}</b></div>
+        ${x.hold_reason ? `<div style="color:#c2410c; margin-top:3px;">보류 사유: ${esc(x.hold_reason)}</div>` : ''}
+        <div style="color:#9a9da3; font-size:11px; margin-top:3px;">${new Date(x.created_at).toLocaleDateString('ko-KR')}${x.paid_out_at ? ' · 지급 ' + new Date(x.paid_out_at).toLocaleDateString('ko-KR') : ''}</div>
+      </div>`).join('');
   }
 
   document.querySelectorAll('[data-mypage-target]').forEach(btn => {
@@ -2234,6 +2575,9 @@ document.addEventListener('DOMContentLoaded', () => {
     const myOffersMenuItem = document.getElementById('myPageMyOffersMenuItem');
     if (browseMenuItem) browseMenuItem.style.display = isProvider ? 'flex' : 'none';
     if (myOffersMenuItem) myOffersMenuItem.style.display = isProvider ? 'flex' : 'none';
+    const settleMenuItem = document.getElementById('myPageSettleMenuItem');
+    if (settleMenuItem) settleMenuItem.style.display = isProvider ? 'flex' : 'none';
+    refreshUnreadBadges();
     const notifySection = document.getElementById('myPageNotifySection');
     if (notifySection) notifySection.classList.toggle('hidden', !isProvider);
     if (isProvider && window.__checkNotifyStatus) window.__checkNotifyStatus();
