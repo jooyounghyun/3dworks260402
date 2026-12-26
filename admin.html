@@ -47,6 +47,43 @@
   .status-cancelled { background:#fde2e2; color:#b42318; }
   .empty-msg { font-size:13px; color: var(--ink-muted); padding:20px 0; text-align:center; }
   .gate-msg { padding:60px 20px; text-align:center; font-size:14px; color: var(--ink-muted); }
+
+  .admin-wrap { max-width:1180px; padding:18px 20px 80px; }
+  .admin-tabs { overflow-x:auto; white-space:nowrap; scrollbar-width:thin; }
+  .admin-tab-btn { flex-shrink:0; }
+  .ops-head { display:flex; justify-content:space-between; align-items:center; gap:14px; flex-wrap:wrap; margin-bottom:20px; }
+  .ops-head h1 { margin:0; font-size:26px; letter-spacing:-1px; color:#172b42; }
+  .ops-caption { font-size:12px; color:#687789; margin-top:5px; }
+  .ops-tools { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .ops-tools select,.ops-tools button { border:1px solid #dce2e8; border-radius:8px; background:#fff; color:#24364c; padding:9px 12px; font:inherit; font-size:13px; cursor:pointer; }
+  .ops-tools button { background:#233b56; color:white; border-color:#233b56; font-weight:700; }
+  .ops-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin-bottom:24px; }
+  .ops-kpi { text-align:left; padding:17px; background:white; color:#24364c; border:1px solid #e1e5e9; border-radius:12px; min-width:0; font:inherit; cursor:pointer; }
+  .ops-kpi:hover { border-color:#59738c; box-shadow:0 2px 8px #20324a12; }
+  .ops-kpi:focus-visible,.ops-request:focus-visible { outline:3px solid #447aaf; outline-offset:2px; }
+  .ops-kpi span { font-size:12px; color:#596b80; display:block; font-weight:600; }
+  .ops-kpi strong { font-size:30px; line-height:1.4; font-variant-numeric:tabular-nums; display:block; }
+  .ops-kpi small { display:block; font-size:11px; color:#6b7786; margin-top:3px; }
+  .ops-kpi.attn strong { color:#b45b1e; }
+  .ops-kpi.done strong { color:#23735b; }
+  .ops-panels { display:grid; grid-template-columns:minmax(0,1.6fr) minmax(0,1fr); gap:16px; align-items:start; margin-bottom:22px; }
+  .ops-panel { background:#fff; border:1px solid #e1e5e9; border-radius:12px; padding:17px; min-width:0; }
+  .ops-panel h2,#opsFinance h2 { font-size:16px; color:#233b56; margin:0 0 15px; }
+  .ops-line { display:grid; grid-template-columns:1fr auto; align-items:center; gap:8px; font-size:13px; border-top:1px solid #edf0f3; padding:12px 0; }
+  .ops-line:first-child { border:0; }
+  .ops-request { text-align:left; width:100%; border:0; background:transparent; font:inherit; cursor:pointer; }
+  .ops-request .ops-title { font-weight:700; color:#24364c; }
+  .ops-date { font-size:11px; color:#6c7784; margin-top:3px; }
+  .ops-chip { font-size:11px; font-weight:700; padding:4px 8px; border-radius:20px; background:#edf1f5; color:#43566a; white-space:nowrap; }
+  .ops-chip.pending,.ops-chip.payment_pending { background:#fff1d9; color:#8b571b; }
+  .ops-chip.matched,.ops-chip.completed { background:#e0f2e9; color:#23735b; }
+  .ops-chip.cancelled { background:#fbe6e6; color:#a13d3d; }
+  .ops-amounts { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:8px; }
+  .ops-amount { padding:14px; background:#f6f8fa; border-radius:9px; }
+  .ops-amount span { font-size:12px; color:#596b80; display:block; }
+  .ops-amount strong { font-size:14px; color:#586a7b; display:block; margin-top:7px; }
+  #opsError { color:#a13d3d; font-size:13px; margin:10px 0; }
+  @media(max-width:700px){ .admin-wrap{padding:12px 12px 70px}.ops-grid{grid-template-columns:repeat(2,minmax(0,1fr));gap:9px}.ops-panels{grid-template-columns:1fr}.ops-amounts{grid-template-columns:repeat(2,minmax(0,1fr))}.ops-head h1{font-size:22px}.ops-kpi{padding:13px}.ops-kpi strong{font-size:26px} }
 </style>
 </head>
 <body>
@@ -63,13 +100,34 @@
       <span id="adminNotifyMsg" class="req-meta"></span>
     </div>
     <div class="admin-tabs">
-      <button type="button" class="admin-tab-btn active" data-admin-tab="requests">요청 관리</button>
+      <button type="button" class="admin-tab-btn active" data-admin-tab="overview">운영 센터</button>
+      <button type="button" class="admin-tab-btn" data-admin-tab="requests">요청 관리</button>
       <button type="button" class="admin-tab-btn" data-admin-tab="inquiries">문의 관리</button>
       <button type="button" class="admin-tab-btn" data-admin-tab="members">회원 관리</button>
     </div>
 
+    <section id="overviewTab" aria-label="통합 운영 센터">
+      <div class="ops-head">
+        <div><h1>3D해결사 운영 센터</h1><div class="ops-caption" id="opsUpdated" aria-live="polite">운영 데이터를 불러오는 중입니다.</div></div>
+        <div class="ops-tools"><label for="opsPeriod">의뢰 기간</label><select id="opsPeriod"><option value="all">전체</option><option value="today">오늘</option><option value="7">최근 7일</option><option value="30">최근 30일</option></select><button type="button" id="opsRefresh">새로고침</button></div>
+      </div>
+      <p id="opsError" role="alert" hidden></p>
+      <div class="ops-grid" id="opsGrid"></div>
+      <div class="ops-panels">
+        <section class="ops-panel"><h2>최근 의뢰</h2><div id="opsRecent"></div></section>
+        <section class="ops-panel"><h2>회원 및 문의 현황 (전체)</h2><div id="opsMembers"></div></section>
+      </div>
+      <section class="ops-panel" id="opsFinance"><h2>결제 · 정산</h2><div class="ops-amounts">
+        <div class="ops-amount"><span>실제 거래액</span><strong>미연동</strong></div>
+        <div class="ops-amount"><span>수수료 매출</span><strong>미연동</strong></div>
+        <div class="ops-amount"><span>환불액</span><strong>미연동</strong></div>
+        <div class="ops-amount"><span>지급·정산</span><strong>미연동</strong></div>
+      </div><p class="ops-caption">실제 PG 및 정산 시스템 검증·반영 후 집계됩니다. 결제 대기 의뢰는 결제 완료 거래가 아닙니다.</p></section>
+      <section class="ops-panel" style="margin-top:16px"><h2>알림 자동화</h2><p class="ops-caption">기존 문의 알림은 위에서 설정할 수 있습니다. 신규 의뢰 자동화 발송 이력은 미연동 상태입니다.</p></section>
+    </section>
+
     <!-- 요청 관리 -->
-    <div id="requestsTab">
+    <div id="requestsTab" style="display:none;">
       <div class="filter-row" id="statusFilterRow">
         <button type="button" class="filter-btn active" data-status="all">전체</button>
         <button type="button" class="filter-btn" data-status="pending">접수 대기</button>
@@ -90,7 +148,7 @@
     <div id="membersTab" style="display:none;">
       <div class="filter-row" id="memberFilterRow">
         <button type="button" class="filter-btn active" data-member-type="company">업체</button>
-        <button type="button" class="filter-btn" data-member-type="worker">일용구직자</button>
+        <button type="button" class="filter-btn" data-member-type="worker">작업자</button>
         <button type="button" class="filter-btn" data-member-type="user">일반사용자</button>
       </div>
       <div id="membersList"></div>
@@ -174,13 +232,109 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   });
 
+  // --- 통합 운영 센터 (현재 운영 스키마의 읽기 전용 집계) ---
+  const escAdmin = v => String(v == null ? '' : v).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  let opsLoadId = 0;
+  function opsStart(period) {
+    if (period === 'all') return null;
+    const day = new Date(Date.now()+9*3600000).toISOString().slice(0,10);
+    const start = new Date(day+'T00:00:00+09:00');
+    const days = period === 'today' ? 1 : Number(period);
+    start.setUTCDate(start.getUTCDate()-(days-1));
+    return start.toISOString();
+  }
+  async function opsCount(table, condition, start) {
+    let q = supabaseClient.from(table).select('id', {count:'exact',head:true});
+    if (condition) q = q.eq(condition[0],condition[1]);
+    if (start) q = q.gte('created_at',start);
+    const {count,error} = await q;
+    return error || !Number.isInteger(count) ? null : count;
+  }
+  function opsGo(tab,filter) {
+    if(tab==='requests'){
+      currentStatusFilter=filter;
+      document.querySelectorAll('#statusFilterRow .filter-btn').forEach(b=>b.classList.toggle('active',b.dataset.status===filter));
+    }
+    if(tab==='members'){
+      currentMemberType=filter;
+      document.querySelectorAll('#memberFilterRow .filter-btn').forEach(b=>b.classList.toggle('active',b.dataset.memberType===filter));
+    }
+    document.querySelector('[data-admin-tab="'+tab+'"]').click();
+  }
+  async function loadOverview() {
+    const generation=++opsLoadId;
+    const grid=document.getElementById('opsGrid'), recent=document.getElementById('opsRecent'), members=document.getElementById('opsMembers'), err=document.getElementById('opsError');
+    const period=document.getElementById('opsPeriod').value, start=opsStart(period);
+    err.hidden=true;
+    grid.textContent='불러오는 중…';recent.textContent='불러오는 중…';members.textContent='불러오는 중…';
+    try {
+      const {data:{session:now}}=await supabaseClient.auth.getSession();
+      if(!now || now.user.id!==session.user.id) throw new Error('다시 로그인해 주세요.');
+      const {data:me,error:meErr}=await supabaseClient.from('profiles').select('is_admin').eq('id',now.user.id).maybeSingle();
+      if(meErr||!me?.is_admin) throw new Error('관리자 권한을 확인할 수 없습니다.');
+      let rq=supabaseClient.from('work_requests').select('id,request_type,status,created_at').order('created_at',{ascending:false}).limit(10);
+      if(start) rq=rq.gte('created_at',start);
+      const [total,pending,waiting,matched,done,cancelled,company,worker,customer,inquiries,latest]=await Promise.all([
+        opsCount('work_requests',null,start),opsCount('work_requests',['status','pending'],start),
+        opsCount('work_requests',['status','payment_pending'],start),opsCount('work_requests',['status','matched'],start),
+        opsCount('work_requests',['status','completed'],start),opsCount('work_requests',['status','cancelled'],start),
+        opsCount('profiles',['user_type','company']),opsCount('profiles',['user_type','worker']),
+        opsCount('profiles',['user_type','user']),opsCount('support_inquiries',['status','pending']),rq
+      ]);
+      if(generation!==opsLoadId) return;
+      const number=v=>v===null?'조회 실패':v.toLocaleString('ko-KR');
+      const cards=[
+        ['전체 의뢰',total,'all','', '선택 기간 전부'],
+        ['접수·매칭 대기',pending,'pending','attn','견적·지원 확인'],
+        ['결제 대기',waiting,'payment_pending','attn','미결제 의뢰'],
+        ['매칭 완료',matched,'matched','','업체·작업자 확정'],
+        ['작업 완료',done,'completed','done','완료 처리된 의뢰'],
+        ['취소',cancelled,'cancelled','','취소된 의뢰']
+      ];
+      grid.replaceChildren();
+      for(const [label,value,status,cls,desc] of cards){
+        const b=document.createElement('button');b.type='button';b.className='ops-kpi '+cls;
+        b.innerHTML='<span>'+escAdmin(label)+'</span><strong>'+number(value)+'</strong><small>'+escAdmin(desc)+'</small>';
+        b.addEventListener('click',()=>opsGo('requests',status));grid.append(b);
+      }
+      recent.replaceChildren();
+      if(latest.error) recent.textContent='의뢰를 불러오지 못했습니다.';
+      else if(!latest.data?.length) recent.textContent='선택 기간에 의뢰가 없습니다.';
+      else for(const r of latest.data){
+        const b=document.createElement('button');b.type='button';b.className='ops-request ops-line';
+        const label=REQUEST_TYPE_LABELS[r.request_type]||r.request_type, status=STATUS_LABELS[r.status]||r.status;
+        b.innerHTML='<div><div class="ops-title">'+escAdmin(label)+'</div><div class="ops-date">'+escAdmin(new Date(r.created_at).toLocaleString('ko-KR',{timeZone:'Asia/Seoul'}))+'</div></div><span class="ops-chip '+(Object.hasOwn(STATUS_LABELS,r.status)?r.status:'')+'">'+escAdmin(status)+'</span>';
+        b.addEventListener('click',async()=>{opsGo('requests',Object.hasOwn(STATUS_LABELS,r.status)?r.status:'all');});recent.append(b);
+      }
+      members.replaceChildren();
+      for(const [label,value,tab,filter] of [['등록 업체',company,'members','company'],['등록 작업자',worker,'members','worker'],['일반 회원',customer,'members','user'],['답변 대기 문의',inquiries,'inquiries','']]){
+        const b=document.createElement('button');b.type='button';b.className='ops-request ops-line';b.innerHTML='<span>'+escAdmin(label)+'</span><strong>'+number(value)+'</strong>';b.addEventListener('click',()=>opsGo(tab,filter));members.append(b);
+      }
+      if([total,pending,waiting,matched,done,cancelled,company,worker,customer,inquiries].includes(null)||latest.error){err.textContent='일부 데이터를 불러오지 못했습니다. 새로고침하여 다시 시도해 주세요.';err.hidden=false;}
+      document.getElementById('opsUpdated').textContent='조회 시각 '+new Date().toLocaleString('ko-KR',{timeZone:'Asia/Seoul'})+' (한국시간)';
+    } catch(e) {
+      if(generation!==opsLoadId)return;grid.textContent=''; recent.textContent='';members.textContent='';err.textContent='운영 현황을 불러올 수 없습니다. 로그인 상태를 확인하고 다시 시도해 주세요.';err.hidden=false;
+    }
+  }
+  document.getElementById('opsRefresh').addEventListener('click',loadOverview);
+  document.getElementById('opsPeriod').addEventListener('change',loadOverview);
+  supabaseClient.auth.onAuthStateChange?.((event,newSession)=>{
+    if(event==='SIGNED_OUT'||!newSession||newSession.user.id!==session.user.id){
+      ++opsLoadId;adminArea.style.display='none';gateArea.style.display='block';gateArea.innerHTML='<p class="gate-msg">관리자 계정으로 다시 로그인해 주세요.</p>';
+      ['opsGrid','opsRecent','opsMembers','requestsList','inquiriesList','membersList'].forEach(id=>{document.getElementById(id).textContent='';});
+    }
+  });
+
   // --- 탭 전환 ---
   document.querySelectorAll('[data-admin-tab]').forEach(btn => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('[data-admin-tab]').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
       const target = btn.dataset.adminTab;
+      document.getElementById('overviewTab').style.display = target === 'overview' ? 'block' : 'none';
       document.getElementById('requestsTab').style.display = target === 'requests' ? 'block' : 'none';
+      if (target === 'overview') loadOverview();
+      if (target === 'requests') loadRequests();
       document.getElementById('inquiriesTab').style.display = target === 'inquiries' ? 'block' : 'none';
       document.getElementById('membersTab').style.display = target === 'members' ? 'block' : 'none';
       if (target === 'inquiries') loadInquiries();
@@ -210,7 +364,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (currentStatusFilter !== 'all') query = query.eq('status', currentStatusFilter);
     const { data: requests, error } = await query;
 
-    if (error) { listEl.innerHTML = '<p class="empty-msg">불러오기 실패: ' + error.message + '</p>'; return; }
+    if (error) { listEl.innerHTML = '<p class="empty-msg">불러오기 실패: ' + escAdmin(error.message) + '</p>'; return; }
     if (!requests || requests.length === 0) { listEl.innerHTML = '<p class="empty-msg">해당하는 요청이 없습니다.</p>'; return; }
 
     const userIds = [...new Set(requests.map(r => r.user_id))];
@@ -230,8 +384,8 @@ document.addEventListener('DOMContentLoaded', async () => {
       card.innerHTML = `
         <div class="req-card-top">
           <div>
-            <div class="req-type">${REQUEST_TYPE_LABELS[r.request_type] || r.request_type}</div>
-            <div class="req-meta">${requesterLabel} · ${dateStr}</div>
+            <div class="req-type">${escAdmin(REQUEST_TYPE_LABELS[r.request_type] || r.request_type)}</div>
+            <div class="req-meta">${escAdmin(requesterLabel)} · ${dateStr}</div>
           </div>
           <select class="req-status-select" data-req-id="${r.id}">
             ${Object.entries(STATUS_LABELS).map(([k, v]) => `<option value="${k}" ${k === r.status ? 'selected' : ''}>${v}</option>`).join('')}
@@ -242,7 +396,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           <button type="button" data-toggle-chat="${r.id}">채팅</button>
         </div>
         <div class="req-detail" id="detail-${r.id}">
-          <pre>${JSON.stringify(r.payload, null, 2)}</pre>
+          <pre>${escAdmin(JSON.stringify(r.payload, null, 2))}</pre>
           <div class="req-photos" id="photos-${r.id}"></div>
         </div>
         <div class="chat-panel" id="chat-${r.id}">
@@ -283,7 +437,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         if (error || !signed) return;
         photosBox.innerHTML = signed
           .filter(s => s.signedUrl)
-          .map(s => `<a href="${s.signedUrl}" target="_blank"><img src="${s.signedUrl}" style="cursor:zoom-in;"></a>`)
+          .map(s => `<a href="${escAdmin(s.signedUrl)}" target="_blank" rel="noopener"><img src="${escAdmin(s.signedUrl)}" style="cursor:zoom-in;"></a>`)
           .join('');
       });
     });
@@ -347,7 +501,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const { data: inquiries, error } = await supabaseClient
       .from('support_inquiries').select('*').order('created_at', { ascending: false });
 
-    if (error) { listEl.innerHTML = '<p class="empty-msg">불러오기 실패: ' + error.message + '</p>'; return; }
+    if (error) { listEl.innerHTML = '<p class="empty-msg">불러오기 실패: ' + escAdmin(error.message) + '</p>'; return; }
     if (!inquiries || inquiries.length === 0) { listEl.innerHTML = '<p class="empty-msg">등록된 문의가 없습니다.</p>'; return; }
 
     const userIds = [...new Set(inquiries.map(q => q.user_id))];
@@ -366,7 +520,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       const card = document.createElement('div');
       card.className = 'inquiry-card';
       card.innerHTML = `
-        <div class="req-meta">${requesterLabel} · ${dateStr} <span class="status-pill ${statusClass}">${INQUIRY_STATUS_LABELS[q.status] || q.status}</span></div>
+        <div class="req-meta">${escAdmin(requesterLabel)} · ${dateStr} <span class="status-pill ${statusClass}">${escAdmin(INQUIRY_STATUS_LABELS[q.status] || q.status)}</span></div>
         <div style="margin-top:8px; font-size:13.5px; white-space:pre-wrap;">${escInq(q.content)}</div>
         ${(q.photo_urls && q.photo_urls.length) ? `<div class="inq-photos" style="display:grid; grid-template-columns:repeat(4,1fr); gap:6px; margin-top:8px;"></div>` : ''}
         <textarea class="reply-box" placeholder="답변을 입력하세요" data-inquiry-id="${q.id}">${escInq(q.admin_reply || '')}</textarea>
@@ -379,7 +533,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           const box = card.querySelector('.inq-photos');
           if (!box) return;
           box.innerHTML = (signed || []).filter(s => s.signedUrl).map(s =>
-            `<a href="${s.signedUrl}" target="_blank" rel="noopener"><img src="${s.signedUrl}" style="width:100%; aspect-ratio:1/1; object-fit:cover; border-radius:6px;" alt="첨부 사진"></a>`).join('');
+            `<a href="${escAdmin(s.signedUrl)}" target="_blank" rel="noopener"><img src="${escAdmin(s.signedUrl)}" style="width:100%; aspect-ratio:1/1; object-fit:cover; border-radius:6px;" alt="첨부 사진"></a>`).join('');
         });
       }
     });
@@ -427,7 +581,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       .eq('user_type', currentMemberType)
       .order('created_at', { ascending: false });
 
-    if (error) { listEl.innerHTML = '<p class="empty-msg">불러오기 실패: ' + error.message + '</p>'; return; }
+    if (error) { listEl.innerHTML = '<p class="empty-msg">불러오기 실패: ' + escAdmin(error.message) + '</p>'; return; }
     if (!members || members.length === 0) { listEl.innerHTML = '<p class="empty-msg">등록된 회원이 없습니다.</p>'; return; }
 
     const memberIds = members.map(m => m.id);
@@ -456,39 +610,39 @@ document.addEventListener('DOMContentLoaded', async () => {
         const specialtiesLabel = (m.specialties || []).map(s => REQUEST_TYPE_LABELS[s] || s).join(', ') || '-';
         bodyHtml = `
           <div style="display:flex; justify-content:space-between; align-items:center;">
-            <div style="font-size:15px; font-weight:700;">${label}</div>
+            <div style="font-size:15px; font-weight:700;">${escAdmin(label)}</div>
             <div class="req-meta">가입일 ${dateStr}</div>
           </div>
-          <div class="req-meta" style="margin-top:4px;">${m.phone || '-'} · ${ratingLabel(m.id)}</div>
-          ${m.intro ? `<div style="font-size:12.5px; margin-top:8px; color:var(--ink);">${m.intro}</div>` : ''}
+          <div class="req-meta" style="margin-top:4px;">${escAdmin(m.phone || '-')} · ${ratingLabel(m.id)}</div>
+          ${m.intro ? `<div style="font-size:12.5px; margin-top:8px; color:var(--ink);">${escAdmin(m.intro)}</div>` : ''}
           <div style="font-size:12.5px; margin-top:8px; line-height:1.7;">
-            <b>주력분야</b> ${specialtiesLabel}<br>
-            <b>경력</b> ${m.career_years || '-'}년 · <b>활동지역</b> ${m.service_area || '-'}<br>
-            <b>자격증</b> ${m.certifications || '-'}
+            <b>주력분야</b> ${escAdmin(specialtiesLabel)}<br>
+            <b>경력</b> ${escAdmin(m.career_years || '-')}년 · <b>활동지역</b> ${escAdmin(m.service_area || '-')}<br>
+            <b>자격증</b> ${escAdmin(m.certifications || '-')}
           </div>
         `;
       } else if (currentMemberType === 'worker') {
-        const label = m.phone || '구직자';
+        const label = m.phone || '작업자';
         const workerTypesLabel = (m.worker_types || []).join(', ') || '-';
         bodyHtml = `
           <div style="display:flex; justify-content:space-between; align-items:center;">
-            <div style="font-size:15px; font-weight:700;">${label}</div>
+            <div style="font-size:15px; font-weight:700;">${escAdmin(label)}</div>
             <div class="req-meta">가입일 ${dateStr}</div>
           </div>
           <div class="req-meta" style="margin-top:4px;">${ratingLabel(m.id)}</div>
           <div style="font-size:12.5px; margin-top:8px; line-height:1.7;">
-            <b>공종</b> ${workerTypesLabel}<br>
-            <b>경력</b> ${m.career_years || '-'}년 · <b>나이대</b> ${m.age_range || '-'} · <b>활동지역</b> ${m.service_area || '-'}<br>
-            <b>자격증</b> ${m.certifications || '-'}<br>
-            <b>보유장비</b> ${m.equipment || '-'}<br>
-            ${m.is_foreign ? `<b>외국인</b> 예 (체류자격: ${m.visa_type || '미입력'})` : ''}
+            <b>공종</b> ${escAdmin(workerTypesLabel)}<br>
+            <b>경력</b> ${escAdmin(m.career_years || '-')}년 · <b>나이대</b> ${escAdmin(m.age_range || '-')} · <b>활동지역</b> ${escAdmin(m.service_area || '-')}<br>
+            <b>자격증</b> ${escAdmin(m.certifications || '-')}<br>
+            <b>보유장비</b> ${escAdmin(m.equipment || '-')}<br>
+            ${m.is_foreign ? `<b>외국인</b> 예 (체류자격: ${escAdmin(m.visa_type || '미입력')})` : ''}
           </div>
         `;
       } else {
         const label = m.phone || '일반사용자';
         bodyHtml = `
           <div style="display:flex; justify-content:space-between; align-items:center;">
-            <div style="font-size:15px; font-weight:700;">${label}</div>
+            <div style="font-size:15px; font-weight:700;">${escAdmin(label)}</div>
             <div class="req-meta">가입일 ${dateStr}</div>
           </div>
         `;
@@ -522,8 +676,9 @@ document.addEventListener('DOMContentLoaded', async () => {
     });
   }
 
-  loadRequests();
+  loadOverview();
 });
 </script>
 </body>
 </html>
+
