@@ -52,3 +52,34 @@ on conflict do nothing;
 insert into public.profiles (id, phone, user_type, is_admin)
 values ('00000000-0000-0000-0000-00000000000a', '01000000000', 'user', true)
 on conflict (id) do nothing;
+
+-- PortOne 결제 단건 조회 결과에서 Edge Function 이 만드는 검증 정보(p_pg)를 흉내 낸다.
+-- 기본값은 "모든 것이 맞는" 결제. p_extra 로 특정 값만 바꾸거나 빼서(null) 실패 경우를 만든다.
+create or replace function t.pg(p_payment_id text, p_extra jsonb default '{}'::jsonb) returns jsonb
+language plpgsql security definer set search_path = '' as $$
+declare
+  v record;
+begin
+  select * into v from public.payments where payment_id = p_payment_id;
+  return jsonb_strip_nulls(jsonb_build_object(
+    'env', public.payment_environment(),
+    'id', p_payment_id,
+    'store_id', public.payment_channel_setting('store_id'),
+    'channel_type', v.channel_mode,
+    'channel_key', v.channel_key,
+    'pg_provider', public.payment_channel_setting('pg_provider'),
+    'method', v.pay_method,
+    'paid_at', now(),
+    'va_expires_at', v.va_expires_at)) || coalesce(p_extra, '{}'::jsonb);
+end $$;
+grant execute on function t.pg(text, jsonb) to anon, authenticated, service_role;
+
+-- 격리 테스트 환경 설정(공개값만, 가짜 상점·채널 키)
+create or replace function t.use_payment_env(p_env text) returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  insert into public.app_settings (key, value) values
+    ('payment_environment', to_jsonb(p_env)),
+    ('payment_channel', '{"store_id":"store-test-fixture","channel_key":"channel-key-test-fixture","pg_provider":"INICIS_V2"}'::jsonb)
+  on conflict (key) do update set value = excluded.value;
+end $$;

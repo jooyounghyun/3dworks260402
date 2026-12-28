@@ -52,7 +52,7 @@ test("모의 환불: PG 를 부르지 않고 완료 기록, DB 에는 은행·�
 test("이미 처리 중·완료·미승인 건은 PG 호출 없이 그대로 반환(중복 환불 방지)", async () => {
   for (const result of ["in_progress", "already_completed", "not_approved"]) {
     const { rpc, calls } = db({ result });
-    assert.equal(await processRefund(RID, null, { rpc, mode: "live", apiSecret: "S", storeId: "store-1", getPayment: async () => null }), result);
+    assert.equal(await processRefund(RID, null, { rpc, mode: "live", apiSecret: "S", storeId: "store-1", env: "test", getPayment: async () => null }), result);
     assert.equal(calls.length, 1);
   }
 });
@@ -68,7 +68,7 @@ test("실환불: 취소 API 형식(currentCancellableAmount 포함) → PortOne 
   let sent: { url: string; body: Record<string, unknown>; auth: string | null } | null = null;
   const after: PortOnePayment = { id: PID, status: "PARTIAL_CANCELLED", storeId: "store-1", amount: { total: 500000, cancelled: 200000 } };
   const r = await processRefund(RID, null, {
-    rpc, mode: "live", apiSecret: "SECRET", storeId: "store-1",
+    rpc, mode: "live", apiSecret: "SECRET", storeId: "store-1", env: "test",
     fetchImpl: async (url, init) => {
       sent = { url, body: JSON.parse(String(init?.body)), auth: new Headers(init?.headers).get("Authorization") };
       return new Response("{}", { status: 200 });
@@ -80,12 +80,23 @@ test("실환불: 취소 API 형식(currentCancellableAmount 포함) → PortOne 
   assert.equal(sent!.auth, "PortOne SECRET");
   assert.deepEqual(sent!.body, { storeId: "store-1", amount: 200000, reason: "범위 축소", currentCancellableAmount: 500000 });
   assert.deepEqual([calls[1].args.p_portone_status, calls[1].args.p_cancelled_total], ["PARTIAL_CANCELLED", 200000]);
+  // REV-005: DB 가 결제 기록의 환경·채널과 대조할 검증 정보도 넘긴다
+  assert.equal((calls[1].args.p_pg as Record<string, unknown>).env, "test");
+  assert.equal((calls[1].args.p_pg as Record<string, unknown>).id, PID);
+});
+
+test("실환불: PORTONE_ENV 가 없으면 PG 호출 없이 실패", async () => {
+  const { rpc, calls } = db(claimed());
+  let fetched = 0;
+  assert.equal(await processRefund(RID, null, { rpc, mode: "live", apiSecret: "S", storeId: "store-1", getPayment: async () => null, fetchImpl: async () => { fetched++; return new Response(); } }), "failed");
+  assert.equal(fetched, 0);
+  assert.match(String(calls[1].args.p_error), /설정 누락/);
 });
 
 test("실환불: 취소 응답이 성공이어도 PortOne 상태가 안 바뀌었으면 실패(재시도 대상)", async () => {
   const { rpc, calls } = db(claimed());
   const r = await processRefund(RID, null, {
-    rpc, mode: "live", apiSecret: "S", storeId: "store-1",
+    rpc, mode: "live", apiSecret: "S", storeId: "store-1", env: "test",
     fetchImpl: async () => new Response("{}", { status: 200 }),
     getPayment: async () => ({ id: PID, status: "PAID", storeId: "store-1", amount: { total: 500000, cancelled: 0 } }),
   });
@@ -96,7 +107,7 @@ test("실환불: 취소 응답이 성공이어도 PortOne 상태가 안 바뀌�
 test("실환불: 응답이 유실(네트워크 오류)돼도 PortOne 에 반영됐으면 완료로 기록", async () => {
   const { rpc } = db(claimed());
   const r = await processRefund(RID, null, {
-    rpc, mode: "live", apiSecret: "S", storeId: "store-1",
+    rpc, mode: "live", apiSecret: "S", storeId: "store-1", env: "test",
     fetchImpl: async () => { throw new Error("socket hang up"); },
     getPayment: async () => ({ id: PID, status: "PARTIAL_CANCELLED", storeId: "store-1", amount: { total: 500000, cancelled: 200000 } }),
   });

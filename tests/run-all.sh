@@ -8,6 +8,15 @@ echo "### 1) DB 마이그레이션 테스트 (권한 차단·관리자 경로·�
 bash tests/db/run.sh
 echo
 echo "### 2) Edge Function 로직 테스트 (PortOne 조회·검증·웹훅 서명·가상계좌·환불·지급 잠금·가짜 OneSignal 발송)"
+# 공식 PortOne 서버 SDK 를 받아 웹훅 서명 검증을 교차 확인(받지 못하면 그 테스트만 건너뜀)
+if [ -z "${PORTONE_SDK_DIR:-}" ]; then
+  SDK_TMP="$(mktemp -d)"
+  if (cd "$SDK_TMP" && npm pack --silent @portone/server-sdk@0.21.0 >/dev/null 2>&1 && tar xzf portone-server-sdk-0.21.0.tgz); then
+    export PORTONE_SDK_DIR="$SDK_TMP/package"
+  else
+    echo "(PortOne SDK 를 받지 못해 SDK 교차 확인은 건너뜀)"
+  fi
+fi
 node --experimental-strip-types --test tests/functions/portone.test.ts tests/functions/refund_payout.test.ts tests/functions/notify.test.ts
 echo
 echo "### 3) 화면 회귀 테스트 (가입·마이페이지·결제·견적·관리자)"

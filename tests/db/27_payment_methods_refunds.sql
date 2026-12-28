@@ -4,6 +4,7 @@
 \set V1 '''50000000-0000-0000-0000-000000000001'''
 \set V2 '''50000000-0000-0000-0000-000000000002'''
 \set V3 '''50000000-0000-0000-0000-000000000003'''
+select t.use_payment_env('test');  -- REV-005 격리 테스트 환경
 create temp table pv (label text, payment_id text, amount int);
 grant all on pv to authenticated, service_role;
 
@@ -28,7 +29,8 @@ set local request.jwt.claim.sub = '00000000-0000-0000-0000-00000000000c';
 update public.offers set status = 'selected' where request_id in (:V1, :V2, :V3);
 update public.work_requests set status = 'payment_pending' where id in (:V1, :V2, :V3);
 select t.eq((public.payment_public_config() -> 'methods') ? 'VIRTUAL_ACCOUNT', true, '[설정] 화면용 결제 설정에 허용 수단 표시');
-select t.eq((public.payment_public_config() ->> 'live')::boolean, false, '[설정] 실결제 기본 꺼짐');
+select t.eq((public.payment_public_config() ->> 'live')::boolean, false, '[설정] 격리 테스트 환경: 실결제 아님');
+select t.eq(public.payment_public_config() ->> 'environment', 'test', '[설정] 화면 설정에 결제 환경(test) 표시');
 insert into pv select 'V1', payment_id, amount from public.create_payment_intent(:V1, 'virtual_account');
 insert into pv select 'V2', payment_id, amount from public.create_payment_intent(:V2, 'VIRTUAL_ACCOUNT');
 insert into pv select 'V3', payment_id, amount from public.create_payment_intent(:V3, 'TRANSFER');
@@ -38,16 +40,16 @@ commit;
 -- ---------- 가상계좌: 발급 ≠ 결제 ----------
 begin;
 set local role service_role;
-select t.eq(public.record_virtual_account_issued((select payment_id from pv where label='V1'), 499000, 'KRW', now() + interval '1 day', 'SHINHAN', 'TEST'),
+select t.eq(public.record_virtual_account_issued((select payment_id from pv where label='V1'), 499000, 'KRW', t.pg((select payment_id from pv where label='V1'), jsonb_build_object('method', 'VIRTUAL_ACCOUNT', 'va_expires_at', now() + interval '1 day', 'va_bank', 'SHINHAN'::text))),
   'amount_mismatch', '[가상계좌] 발급 금액이 다르면 amount_mismatch');
 rollback;
 begin;
 set local role service_role;
-select t.eq(public.record_virtual_account_issued((select payment_id from pv where label='V1'), 500000, 'KRW', now() + interval '1 day', 'SHINHAN', 'TEST'),
+select t.eq(public.record_virtual_account_issued((select payment_id from pv where label='V1'), 500000, 'KRW', t.pg((select payment_id from pv where label='V1'), jsonb_build_object('method', 'VIRTUAL_ACCOUNT', 'va_expires_at', now() + interval '1 day', 'va_bank', 'SHINHAN'::text))),
   'issued', '[가상계좌] 발급 기록(입금 대기)');
-select t.eq(public.record_virtual_account_issued((select payment_id from pv where label='V1'), 500000, 'KRW', now() + interval '1 day', 'SHINHAN', 'TEST'),
+select t.eq(public.record_virtual_account_issued((select payment_id from pv where label='V1'), 500000, 'KRW', t.pg((select payment_id from pv where label='V1'), jsonb_build_object('method', 'VIRTUAL_ACCOUNT', 'va_expires_at', now() + interval '1 day', 'va_bank', 'SHINHAN'::text))),
   'already_issued', '[가상계좌] 중복 발급 웹훅 무시');
-select t.eq(public.record_virtual_account_issued((select payment_id from pv where label='V3'), 300000, 'KRW', now() + interval '1 day', 'SHINHAN', 'TEST'),
+select t.eq(public.record_virtual_account_issued((select payment_id from pv where label='V3'), 300000, 'KRW', t.pg((select payment_id from pv where label='V3'), jsonb_build_object('method', 'VIRTUAL_ACCOUNT', 'va_expires_at', now() + interval '1 day', 'va_bank', 'SHINHAN'::text))),
   'needs_review', '[가상계좌] 계좌이체 결제에 가상계좌 발급 신호 → 검토');
 commit;
 select t.eq((select status from public.work_requests where id = :V1), 'payment_pending', '[가상계좌] 발급만으로 매칭 확정 안 됨');
@@ -60,25 +62,25 @@ rollback;
 
 begin;
 set local role service_role;
-select t.eq(public.confirm_payment_match((select payment_id from pv where label='V1'), 500000, 'KRW', 'tx-v1', 'PAID', 'VIRTUAL_ACCOUNT', 'TEST'), 'matched', '[가상계좌] 입금(PAID) 확인 후 매칭 확정');
-select t.eq(public.record_virtual_account_issued((select payment_id from pv where label='V1'), 500000, 'KRW', now() + interval '1 day', 'SHINHAN', 'TEST'),
+select t.eq(public.confirm_payment_match((select payment_id from pv where label='V1'), 500000, 'KRW', 'tx-v1', 'PAID', t.pg((select payment_id from pv where label='V1'), '{"method": "VIRTUAL_ACCOUNT", "channel_type": "TEST"}')), 'matched', '[가상계좌] 입금(PAID) 확인 후 매칭 확정');
+select t.eq(public.record_virtual_account_issued((select payment_id from pv where label='V1'), 500000, 'KRW', t.pg((select payment_id from pv where label='V1'), jsonb_build_object('method', 'VIRTUAL_ACCOUNT', 'va_expires_at', now() + interval '1 day', 'va_bank', 'SHINHAN'::text))),
   'already_paid', '[순서 뒤바뀜] 늦게 온 발급 웹훅이 결제 완료를 되돌리지 않음');
-select t.eq(public.mark_payment_failed((select payment_id from pv where label='V1'), 'FAILED', 'late'), 'unchanged', '[순서 뒤바뀜] 늦게 온 실패 웹훅 무시');
+select t.eq(public.mark_payment_failed((select payment_id from pv where label='V1'), 'FAILED', 'late', t.pg((select payment_id from pv where label='V1'))), 'unchanged', '[순서 뒤바뀜] 늦게 온 실패 웹훅 무시');
 commit;
 
 -- 만료 → 만료 뒤 입금은 자동 매칭하지 않음
 begin;
 set local role service_role;
-select t.eq(public.record_virtual_account_issued((select payment_id from pv where label='V2'), 400000, 'KRW', now() - interval '1 minute', null, 'TEST'), 'issued', '[만료] V2 발급(기한 지난 상태로 가정)');
+select t.eq(public.record_virtual_account_issued((select payment_id from pv where label='V2'), 400000, 'KRW', t.pg((select payment_id from pv where label='V2'), jsonb_build_object('method', 'VIRTUAL_ACCOUNT', 'va_expires_at', now() - interval '1 minute', 'va_bank', null::text))), 'issued', '[만료] V2 발급(기한 지난 상태로 가정)');
 select t.ok(public.expire_virtual_accounts() >= 1, '[만료] 기한 지난 가상계좌 만료 처리');
-select t.eq(public.confirm_payment_match((select payment_id from pv where label='V2'), 400000, 'KRW', 'tx-v2', 'PAID', 'VIRTUAL_ACCOUNT', 'TEST'), 'needs_review', '[만료] 만료 뒤 입금 → 검토 대상(자동 매칭 안 함)');
+select t.eq(public.confirm_payment_match((select payment_id from pv where label='V2'), 400000, 'KRW', 'tx-v2', 'PAID', t.pg((select payment_id from pv where label='V2'), '{"method": "VIRTUAL_ACCOUNT", "channel_type": "TEST"}')), 'needs_review', '[만료] 만료 뒤 입금 → 검토 대상(자동 매칭 안 함)');
 commit;
 select t.eq((select status from public.work_requests where id = :V2), 'payment_pending', '[만료] 만료 뒤 입금은 의뢰 미확정');
 
 -- 결제수단·채널 불일치
 begin;
 set local role service_role;
-select t.eq(public.confirm_payment_match((select payment_id from pv where label='V3'), 300000, 'KRW', 'tx-v3', 'PAID', 'CARD', 'TEST'), 'invalid_state', '[수단] 검토 중 건은 확정 안 됨');
+select t.eq(public.confirm_payment_match((select payment_id from pv where label='V3'), 300000, 'KRW', 'tx-v3', 'PAID', t.pg((select payment_id from pv where label='V3'), '{"method": "CARD", "channel_type": "TEST"}')), 'invalid_state', '[수단] 검토 중 건은 확정 안 됨');
 commit;
 begin;
 set local role authenticated;
@@ -88,8 +90,8 @@ insert into pv select 'V2b', payment_id, amount from public.create_payment_inten
 commit;
 begin;
 set local role service_role;
-select t.eq(public.confirm_payment_match((select payment_id from pv where label='V3b'), 300000, 'KRW', 'tx-v3b', 'PAID', 'CARD', 'TEST'), 'needs_review', '[수단] 계좌이체로 준비했는데 카드 결제로 확인 → 검토');
-select t.eq(public.confirm_payment_match((select payment_id from pv where label='V2b'), 400000, 'KRW', 'tx-v2b', 'PAID', 'CARD', 'LIVE'), 'needs_review', '[채널] TEST 결제인데 LIVE 채널 결제로 확인 → 검토(실결제 차단)');
+select t.eq(public.confirm_payment_match((select payment_id from pv where label='V3b'), 300000, 'KRW', 'tx-v3b', 'PAID', t.pg((select payment_id from pv where label='V3b'), '{"method": "CARD", "channel_type": "TEST"}')), 'needs_review', '[수단] 계좌이체로 준비했는데 카드 결제로 확인 → 검토');
+select t.eq(public.confirm_payment_match((select payment_id from pv where label='V2b'), 400000, 'KRW', 'tx-v2b', 'PAID', t.pg((select payment_id from pv where label='V2b'), '{"method": "CARD", "channel_type": "LIVE"}')), 'needs_review', '[채널] TEST 결제인데 LIVE 채널 결제로 확인 → 검토(실결제 차단)');
 commit;
 
 -- ---------- 환불: 요청 → 승인 → 처리(중복 방지) → 기록 ----------
@@ -122,8 +124,8 @@ select t.eq(public.claim_refund_for_processing((select id from public.refund_req
 select t.eq(public.claim_refund_for_processing((select id from public.refund_requests where request_id = :V1)) ->> 'result', 'in_progress', '[중복 방지] 처리 중 재요청 → 두 번 처리 안 함');
 select t.eq(public.finish_refund_processing((select id from public.refund_requests where request_id = :V1), false, 'live', null, null, 'PG timeout'), 'failed', '[환불 실패] 실패 기록');
 select t.eq(public.claim_refund_for_processing((select id from public.refund_requests where request_id = :V1)) ->> 'result', 'claimed', '[재시도] 실패 건 재처리');
-select t.eq(public.finish_refund_processing((select id from public.refund_requests where request_id = :V1), true, 'live', 'PARTIAL_CANCELLED', 200000), 'completed', '[환불] PortOne 부분 취소 확인 → 완료');
-select t.eq(public.finish_refund_processing((select id from public.refund_requests where request_id = :V1), true, 'live', 'PARTIAL_CANCELLED', 200000), 'already_completed', '[중복 방지] 완료 결과 재수신 무시');
+select t.eq(public.finish_refund_processing((select id from public.refund_requests where request_id = :V1), true, 'live', 'PARTIAL_CANCELLED', 200000, null, t.pg((select p.payment_id from public.payments p join public.refund_requests r on r.payment_id = p.id where r.request_id = :V1 limit 1))), 'completed', '[환불] PortOne 부분 취소 확인 → 완료');
+select t.eq(public.finish_refund_processing((select id from public.refund_requests where request_id = :V1), true, 'live', 'PARTIAL_CANCELLED', 200000, null, t.pg((select p.payment_id from public.payments p join public.refund_requests r on r.payment_id = p.id where r.request_id = :V1 limit 1))), 'already_completed', '[중복 방지] 완료 결과 재수신 무시');
 commit;
 select t.eq((select status || '/' || refunded_amount from public.payments where payment_id = (select payment_id from pv where label='V1')), 'partially_refunded/200000', '[환불] 결제 부분 환불 200,000 반영');
 select t.eq((select refund_account_last4 from public.refund_requests where request_id = :V1), '1234', '[개인정보] 환불계좌는 끝 4자리만 저장');
@@ -174,6 +176,10 @@ begin;
 update public.app_settings set value = 'true' where key = 'payouts_enabled';
 set local role authenticated;
 set local request.jwt.claim.sub = '00000000-0000-0000-0000-00000000000a';
+select t.expect_error($$select public.admin_approve_payout((select id from public.settlements where request_id = '50000000-0000-0000-0000-000000000001'))$$, '42501', '[격리] 지급 스위치를 켜도 테스트 결제의 정산은 지급 거부');
+reset role;
+update public.payments set channel_mode = 'LIVE', environment = 'live' where request_id = :V1;  -- 실결제 건이라고 가정(롤백)
+set local role authenticated;
 select t.ok(public.admin_approve_payout((select id from public.settlements where request_id = :V1)) is not null, '[지급] 스위치 켠 경우 지급 승인 가능(테스트 후 롤백)');
 select t.expect_error($$select public.admin_approve_payout((select id from public.settlements where request_id = '50000000-0000-0000-0000-000000000001'))$$, '22023', '[지급] 같은 정산 중복 지급 차단');
 rollback;

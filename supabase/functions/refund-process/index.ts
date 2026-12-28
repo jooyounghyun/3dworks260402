@@ -6,7 +6,7 @@
 //   - 환불계좌 번호는 응답·로그·DB 에 남기지 않는다(DB 에는 은행·끝 4자리만).
 //
 // 환경변수: SUPABASE_URL, SUPABASE_ANON_KEY, SUPABASE_SERVICE_ROLE_KEY (자동)
-//           실환불 시에만 PORTONE_API_SECRET, PORTONE_STORE_ID, REFUNDS_LIVE=true
+//           실환불 시에만 PORTONE_API_SECRET, PORTONE_STORE_ID, PORTONE_ENV, REFUNDS_LIVE=true
 // =====================================================================
 import { createClient } from "npm:@supabase/supabase-js@2";
 import { getPortOnePayment } from "../_shared/portone.ts";
@@ -52,6 +52,7 @@ Deno.serve(async (req) => {
       mode: live ? "live" : "mock",
       apiSecret,
       storeId: Deno.env.get("PORTONE_STORE_ID") ?? undefined,
+      env: Deno.env.get("PORTONE_ENV") ?? undefined,
       getPayment: apiSecret ? (id) => getPortOnePayment(id, apiSecret) : undefined,
       log: (msg, detail) => console.log("refund-process", msg, detail ?? {}),
     });

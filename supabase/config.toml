@@ -13,3 +13,7 @@ verify_jwt = true
 [functions.notify-dispatch]
 # 예약 실행(cron)이 비밀 헤더(x-dispatch-secret)로 호출. 브라우저에서 부르지 않음.
 verify_jwt = false
+
+[functions.payment-reconcile]
+# 관리자 로그인 필요(함수 안에서 current_user_is_admin 으로 다시 확인). 웹훅 유실 결제 재조회.
+verify_jwt = true

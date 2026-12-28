@@ -113,7 +113,9 @@ const PAY_CFG = `
         return { data: [{ id: 'req-1', request_type: 'demolition', status: 'payment_pending', created_at: '2026-12-16T00:00:00Z', payload: {} }], error: null };
       if (q.table === 'payments') return { data: [{ payment_id: '${PID}', status: 'ready' }], error: null };
     },
-    rpc: (fn, args) => fn === 'create_payment_intent'
+    rpc: (fn, args) => fn === 'payment_public_config'
+      ? { data: { enabled: true, environment: 'test', live: false, store_id: 'store-fixture', channel_key: 'channel-key-fixture', methods: ['CARD'], virtual_account_valid_hours: 24 }, error: null }
+      : fn === 'create_payment_intent'
       ? { data: [{ payment_id: '${PID}', amount: 1100000, order_name: '3D해결사 공사 대금 (2건)',
                    breakdown: { service_kind: 'team', contract_total: 1100000, customer_fee: 0, customer_total: 1100000 } }], error: null }
       : { data: null, error: null },
@@ -129,8 +131,11 @@ test('[결제] PC 결제: 금액은 서버가 정하고, 확정은 서버(paymen
   await page.waitForFunction(() => window.__calls.some((c) => c.kind === 'function' && c.name === 'payment-complete'));
   const all = await calls(page);
   const rpc = all.find((c) => c.kind === 'rpc' && c.fn === 'create_payment_intent');
-  assert.deepEqual(rpc, { kind: 'rpc', fn: 'create_payment_intent', args: { p_request_id: 'req-1' } }, '결제수단 기능이 없는 서버: 예전 인자 그대로(카드)');
+  assert.deepEqual(rpc, { kind: 'rpc', fn: 'create_payment_intent', args: { p_request_id: 'req-1', p_pay_method: 'CARD' } });
   const req = await page.evaluate(() => window.__portoneRequests[0]);
+  assert.equal(req.storeId, 'store-fixture', '상점 ID 는 서버 설정 값');
+  assert.equal(req.channelKey, 'channel-key-fixture', '채널 키는 서버 설정 값(window 전역 값 사용 안 함)');
+  assert.ok(dialogs.some((d) => d.includes('[테스트 결제]')), '테스트 환경임을 결제 전에 안내');
   assert.equal(req.paymentId, PID, '서버가 발급한 paymentId 사용');
   assert.equal(req.totalAmount, 1100000, '서버가 계산한 금액 사용');
   const fn = all.find((c) => c.kind === 'function' && c.name === 'payment-complete');
@@ -144,10 +149,9 @@ test('[결제] PC 결제: 금액은 서버가 정하고, 확정은 서버(paymen
 });
 
 test('[결제수단] 서버가 허용한 수단만 표시, 가상계좌 선택 시 서버에 수단 전달·발급은 결제 완료로 안내 안 함', async () => {
-  const cfg = PAY_CFG.replace("rpc: (fn, args) => fn === 'create_payment_intent'",
-    "rpc: (fn, args) => fn === 'payment_public_config' ? { data: { methods: ['CARD', 'VIRTUAL_ACCOUNT'], live: false, virtual_account_valid_hours: 24 }, error: null } : fn === 'create_payment_intent'")
+  const cfg = PAY_CFG.replace("methods: ['CARD']", "methods: ['CARD', 'VIRTUAL_ACCOUNT']")
     .replace("name === 'payment-complete' ? { data: { result: 'matched', message: 'ok' }, error: null }",
-             "name === 'payment-complete' ? { data: { result: 'issued', message: '가상계좌가 발급되었습니다. 입금 기한 안에 입금하시면 확인 후 매칭이 확정됩니다.' }, error: null }");
+             "name === 'payment-complete' ? { data: { result: 'issued', message: '가상계좌가 발급되었습니다. 입금 기한 안에 입금하시면 확인 후 매칭이 확정됩니다.', deposit: { bank: 'SHINHAN', accountNumber: '56211100000000', remitteeName: '테스트상점', expiredAt: '2026-12-29T14:59:59Z' } }, error: null }");
   const { page, dialogs, context } = await openPage('/', cfg);
   await page.waitForSelector('#myPageBtn');
   await page.click('#myPageBtn');
@@ -168,8 +172,34 @@ test('[결제수단] 서버가 허용한 수단만 표시, 가상계좌 선택 �
   await new Promise((r) => setTimeout(r, 200));
   assert.ok(dialogs.some((d) => d.includes('가상계좌가 발급')), dialogs.join(' | '));
   assert.ok(!dialogs.some((d) => d.includes('매칭이 확정되었습니다')), '가상계좌 발급을 결제 완료로 안내하지 않음');
+  assert.ok(dialogs.some((d) => d.includes('계좌: 56211100000000') && d.includes('입금 기한') && d.includes('기한이 지난 입금은 자동 매칭되지 않고')), '입금 안내(은행·계좌·기한·늦은 입금 안내) 표시');
+  assert.equal(await page.evaluate(() => JSON.stringify(localStorage).includes('56211100000000') || JSON.stringify(sessionStorage).includes('56211100000000')), false, '계좌번호를 브라우저에 저장하지 않음');
   await context.close();
 });
+
+for (const [label, cfgResult] of [
+  ['서버 설정 조회 오류', "{ data: null, error: { message: 'network' } }"],
+  ['결제 환경 disabled(운영 기본값)', "{ data: { enabled: false, environment: 'disabled', live: false, store_id: null, channel_key: null, methods: ['CARD'] }, error: null }"],
+  ['채널 키 누락', "{ data: { enabled: true, environment: 'test', store_id: 'store-fixture', channel_key: null, methods: ['CARD'] }, error: null }"],
+  ['허용 수단 없음', "{ data: { enabled: true, environment: 'test', store_id: 'store-fixture', channel_key: 'channel-key-fixture', methods: [] }, error: null }"],
+]) {
+  test(`[결제 fail-closed] ${label}: 카드 기본값으로 넘어가지 않고 결제 시작 안 함`, async () => {
+    const cfg = PAY_CFG.replace(/fn === 'payment_public_config'\n      \? \{[^\n]*\n/, `fn === 'payment_public_config'\n      ? ${cfgResult}\n`);
+    assert.notEqual(cfg, PAY_CFG);
+    const { page, dialogs, context } = await openPage('/', cfg);
+    await page.waitForSelector('#myPageBtn');
+    await page.click('#myPageBtn');
+    await page.waitForFunction(() => [...document.querySelectorAll('#myPageRequestHistory button')].some((b) => b.innerText === '결제하기'));
+    await page.evaluate(() => [...document.querySelectorAll('#myPageRequestHistory button')].find((b) => b.innerText === '결제하기').click());
+    await page.waitForFunction(() => window.__calls.some((c) => c.kind === 'rpc' && c.fn === 'payment_public_config'));
+    await new Promise((r) => setTimeout(r, 200));
+    const all = await calls(page);
+    assert.ok(!all.some((c) => c.kind === 'rpc' && c.fn === 'create_payment_intent'), '결제 준비 호출 안 함');
+    assert.equal(await page.evaluate(() => (window.__portoneRequests || []).length), 0, '결제창 안 띄움');
+    assert.ok(dialogs.some((d) => d.includes('온라인 결제를 진행할 수 없습니다')), dialogs.join(' | '));
+    await context.close();
+  });
+}
 
 test('[결제] 모바일 복귀: 브라우저 저장소가 비어 있어도 URL 의 paymentId 로 서버 확인', async () => {
   const { page, dialogs, context } = await openPage(`/?paymentId=${PID}&transactionType=PAYMENT&txId=tx-1`, PAY_CFG);

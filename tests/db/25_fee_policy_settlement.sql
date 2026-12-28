@@ -11,6 +11,7 @@
 \set W2 '''00000000-0000-0000-0000-000000000002'''
 
 -- ---------- 정책 버전 ----------
+select t.use_payment_env('test');  -- REV-005 격리 테스트 환경
 select t.eq((select count(*) from public.fee_policies where version = 'v1-2026-12-16'), 2::bigint, '[정책] 개인 작업자·팀 공사 정책 v1 등록');
 select t.eq((public.active_fee_policy('manpower')).params ->> 'business_fee_per_worker_day', '10000', '[정책] 사업자 수수료 1인 1일 10,000원');
 select t.eq((public.active_fee_policy('manpower')).params ->> 'worker_fee_rate_bp', '1000', '[정책] 작업자 수수료 10%');
@@ -122,10 +123,10 @@ select t.eq((select fp.version from public.payments p join public.fee_policies f
 -- ---------- 결제 확정 → 정산 예정 ----------
 begin;
 set local role service_role;
-select t.eq(public.confirm_payment_match((select payment_id from it2 where label='M1'), 960000, 'KRW', 'tx-m1', 'PAID'), 'matched', '[확정] M1 매칭 확정');
-select t.eq(public.confirm_payment_match((select payment_id from it2 where label='T1'), 3000000, 'KRW', 'tx-t1', 'PAID'), 'matched', '[확정] T1 매칭 확정');
-select t.eq(public.confirm_payment_match((select payment_id from it2 where label='T2'), 1500000, 'KRW', 'tx-t2', 'PAID'), 'matched', '[확정] T2 매칭 확정');
-select t.eq(public.confirm_payment_match((select payment_id from it2 where label='M1'), 960000, 'KRW', 'tx-m1', 'PAID'), 'already_paid', '[멱등] 재확정해도');
+select t.eq(public.confirm_payment_match((select payment_id from it2 where label='M1'), 960000, 'KRW', 'tx-m1', 'PAID', t.pg((select payment_id from it2 where label='M1'))), 'matched', '[확정] M1 매칭 확정');
+select t.eq(public.confirm_payment_match((select payment_id from it2 where label='T1'), 3000000, 'KRW', 'tx-t1', 'PAID', t.pg((select payment_id from it2 where label='T1'))), 'matched', '[확정] T1 매칭 확정');
+select t.eq(public.confirm_payment_match((select payment_id from it2 where label='T2'), 1500000, 'KRW', 'tx-t2', 'PAID', t.pg((select payment_id from it2 where label='T2'))), 'matched', '[확정] T2 매칭 확정');
+select t.eq(public.confirm_payment_match((select payment_id from it2 where label='M1'), 960000, 'KRW', 'tx-m1', 'PAID', t.pg((select payment_id from it2 where label='M1'))), 'already_paid', '[멱등] 재확정해도');
 commit;
 select t.eq((select count(*) from public.settlements where request_id = :M1 and status = 'scheduled'), 2::bigint, '[정산] M1 작업자 2명 정산 예정(scheduled) 생성, 재확정해도 중복 없음');
 select t.eq((select sum(payout_amount) from public.settlements where request_id = :M1), 900000::bigint, '[정산] M1 지급 예정 합 900,000 (작업자 수수료 잠금)');
@@ -193,9 +194,9 @@ rollback;
 
 begin;
 set local role service_role;
-select t.eq(public.record_pg_cancellation((select payment_id from it2 where label='T1'), 'CANCELLED', 3000000, '고객 요청'), 'refunded',
+select t.eq(public.record_pg_cancellation((select payment_id from it2 where label='T1'), 'CANCELLED', 3000000, '고객 요청', t.pg((select payment_id from it2 where label='T1'))), 'refunded',
   '[환불] PortOne 전액 취소 확인 → refunded');
-select t.eq(public.record_pg_cancellation((select payment_id from it2 where label='T1'), 'CANCELLED', 3000000), 'already_refunded', '[환불] 중복 기록 방지');
+select t.eq(public.record_pg_cancellation((select payment_id from it2 where label='T1'), 'CANCELLED', 3000000, null, t.pg((select payment_id from it2 where label='T1'))), 'already_refunded', '[환불] 중복 기록 방지');
 commit;
 select t.eq((select status from public.settlements where request_id = :T1), 'cancelled', '[환불] 정산 취소');
 select t.eq((select status from public.work_requests where id = :T1), 'cancelled', '[환불] 의뢰 취소');
@@ -210,7 +211,7 @@ select t.eq((select status from public.settlements where request_id = :T2), 'rea
 commit;
 begin;
 set local role service_role;
-select t.eq(public.record_pg_cancellation((select payment_id from it2 where label='T2'), 'PARTIAL_CANCELLED', 500000), 'partially_refunded',
+select t.eq(public.record_pg_cancellation((select payment_id from it2 where label='T2'), 'PARTIAL_CANCELLED', 500000, null, t.pg((select payment_id from it2 where label='T2'))), 'partially_refunded',
   '[부분 환불] PortOne 부분 취소 확인');
 commit;
 select t.eq((select status from public.settlements where request_id = :T2), 'on_hold', '[부분 환불] 정산 보류(재산정 필요)');
@@ -218,7 +219,7 @@ select t.eq((select status from public.settlements where request_id = :T2), 'on_
 -- 결제 전(ready) 취소는 단순 취소
 begin;
 set local role service_role;
-select t.eq(public.record_pg_cancellation((select payment_id from it2 where label='M2'), 'CANCELLED', 0), 'cancelled', '[취소] 결제 전 취소 → cancelled');
+select t.eq(public.record_pg_cancellation((select payment_id from it2 where label='M2'), 'CANCELLED', 0, null, t.pg((select payment_id from it2 where label='M2'))), 'cancelled', '[취소] 결제 전 취소 → cancelled');
 commit;
 select t.ok((select count(*) from public.admin_audit_log where action in ('open_dispute','resolve_dispute','request_refund','withdraw_refund','mark_work_completed')) >= 5,
   '[관리자] 결제·정산 관리 작업이 감사 로그에 기록됨');

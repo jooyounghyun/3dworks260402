@@ -21,7 +21,7 @@ PID=$("${PSQL_OUT[@]}" -t -A -c "begin; set local role authenticated; set local 
 OUT="$(mktemp)"
 chmod 666 "$OUT"
 for i in $(seq 1 20); do
-  ( "${PSQL_OUT[@]}" -t -A -c "begin; set local role service_role; select public.confirm_payment_match('$PID', 500000, 'KRW', 'tx-$i', 'PAID'); commit;" | grep -E '^[a-z_]+$' >> "$OUT" ) &
+  ( "${PSQL_OUT[@]}" -t -A -c "begin; set local role service_role; select public.confirm_payment_match('$PID', 500000, 'KRW', 'tx-$i', 'PAID', t.pg('$PID')); commit;" | grep -E '^[a-z_]+$' >> "$OUT" ) &
 done
 wait
 MATCHED=$(grep -c '^matched$' "$OUT" || true)

@@ -414,7 +414,8 @@ document.addEventListener('DOMContentLoaded', async () => {
     set('finFee', p.live_enabled ? opsWon(p.fee_revenue) : '실결제 미연동');
     set('finRefund', p.live_enabled ? opsWon(p.refunded) : '실결제 미연동');
     set('finPayout', st.payouts_enabled ? opsWon(st.paid_out) : '지급 미연동 (잠금)');
-    set('finCaption', '최근 30일, 테스트 결제 ' + (p.test_payment_count || 0) + '건은 모든 금액에서 제외했습니다. 결제 대기 의뢰는 결제 완료 거래가 아닙니다.');
+    const envLabel = { disabled: '결제 꺼짐(전체 차단)', test: '테스트 환경', live: '실결제' }[p.environment] || '확인 불가';
+    set('finCaption', '결제 환경: ' + envLabel + '. 최근 30일, 테스트 결제 ' + (p.test_payment_count || 0) + '건(확인 필요 ' + (p.test_needs_review || 0) + '건)은 모든 금액·건수에서 제외했습니다. 결제 대기 의뢰는 결제 완료 거래가 아닙니다.');
   }
 
   async function loadOps() {
@@ -432,7 +433,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       ['거래액 (실결제)', p.live_enabled ? opsWon(p.gross_volume) : off('실결제 미연동'), 'payments'],
       ['수수료 수익', p.live_enabled ? opsWon(p.fee_revenue) : off('실결제 미연동'), 'payments'],
       ['환불액', p.live_enabled ? opsWon(p.refunded) : off('실결제 미연동'), 'refunds'],
-      ['테스트 결제 (제외됨)', (p.test_payment_count || 0) + '건', 'payments'],
+      ['테스트 결제 (제외됨)', (p.test_payment_count || 0) + '건' + (p.test_needs_review ? ' · 확인 필요 ' + p.test_needs_review : ''), 'payments'],
       ['결제 확인 필요', (p.needs_review || 0) + '건', 'payments', (p.needs_review || 0) > 0],
       ['가상계좌 입금 대기', (p.virtual_account_waiting || 0) + '건', 'payments'],
       ['정산 예정 (작업 완료 전)', opsWon(st.scheduled), 'payments'],
@@ -943,7 +944,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     const listEl = document.getElementById('paymentsList');
     listEl.innerHTML = '<p class="empty-msg">불러오는 중...</p>';
     let query = supabaseClient.from('payments')
-      .select('id, payment_id, request_id, user_id, amount, status, service_kind, breakdown, paid_amount, refunded_amount, refund_reason, failure_reason, created_at, paid_at')
+      .select('id, payment_id, request_id, user_id, amount, status, service_kind, breakdown, paid_amount, refunded_amount, refund_reason, failure_reason, created_at, paid_at, is_test, environment')
       .order('created_at', { ascending: false }).limit(100);
     if (PAY_FILTERS[currentPayFilter]) query = query.in('status', PAY_FILTERS[currentPayFilter]);
     const { data: payments, error } = await query;
@@ -976,7 +977,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       const mine = (setts || []).filter(s => s.payment_id === p.id);
       card.innerHTML = `
         <div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">
-          <div style="font-size:15px; font-weight:700;">${won(p.amount)} · ${escP(PAYMENT_STATUS_LABELS[p.status] || p.status)}</div>
+          <div style="font-size:15px; font-weight:700;">${p.is_test ? '<span class="test-badge" style="display:inline-block; padding:1px 7px; margin-right:6px; border-radius:6px; background:#fff4e5; color:#b54708; font-size:12px;">테스트 결제 · 지표·지급 제외</span>' : ''}${won(p.amount)} · ${escP(PAYMENT_STATUS_LABELS[p.status] || p.status)}</div>
           <div class="req-meta">${new Date(p.created_at).toLocaleString('ko-KR')}</div>
         </div>
         <div class="req-meta" style="margin-top:4px;">의뢰 ${escP(r.request_type || '-')} · 의뢰 상태 ${escP(STATUS_LABELS[r.status] || r.status || '-')} · 정책 ${escP(b.policy_version || '-')}</div>

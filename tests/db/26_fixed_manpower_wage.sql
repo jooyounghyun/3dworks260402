@@ -10,6 +10,7 @@
 \set KE '''보통인력/일반인부/예초작업 및 개인장비지참'''
 
 -- ---------- 단가표 ----------
+select t.use_payment_env('test');  -- REV-005 격리 테스트 환경
 select t.eq((select count(*) from jsonb_object_keys((public.active_rate_card()).items)), 28::bigint, '[단가표] 화면 단가 28개 작업 그대로 이관');
 select t.eq(((public.active_rate_card()).items -> :K1 ->> 'base')::int, 150000, '[단가표] 현장 청소정리 150,000 (화면 값과 동일)');
 select t.eq(((public.active_rate_card()).items -> :KE ->> 'equip_fee')::int, 50000, '[단가표] 개인장비지참 장비비 50,000 별도 표시');

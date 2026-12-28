@@ -10,7 +10,7 @@
 //   body: amount, reason, currentCancellableAmount(이중 취소 방지), refundAccount{bank, number, holderName, holderPhoneNumber}
 //   (@portone/server-sdk 0.21 타입 정의 기준. 문서 사이트는 이 개발 환경에서 접속 불가해 콘솔에서 재확인 필요)
 // =====================================================================
-import { PORTONE_API_BASE, type FetchLike, type PortOnePayment, type RpcLike } from "./portone.ts";
+import { parseEnv, pgSnapshot, PORTONE_API_BASE, type FetchLike, type PortOnePayment, type RpcLike } from "./portone.ts";
 
 export interface RefundAccount {
   bank: string;          // PortOne Bank 코드 (예: SHINHAN)
@@ -27,6 +27,8 @@ export interface RefundDeps {
   fetchImpl?: FetchLike;
   apiSecret?: string;
   storeId?: string;
+  /** 실환불 필수: PORTONE_ENV (test | live). DB 가 결제 기록 환경·채널과 대조한다. */
+  env?: string;
   getPayment?: (paymentId: string) => Promise<PortOnePayment | null>;
   log?: (msg: string, detail?: Record<string, unknown>) => void;
 }
@@ -63,7 +65,7 @@ export async function processRefund(refundId: string, account: RefundAccount | n
   const finish = async (ok: boolean, extra: Record<string, unknown> = {}) => {
     const { data, error: e } = await deps.rpc("finish_refund_processing", {
       p_refund_id: refundId, p_ok: ok, p_mode: deps.mode,
-      p_portone_status: null, p_cancelled_total: null, p_error: null, ...extra,
+      p_portone_status: null, p_cancelled_total: null, p_error: null, p_pg: null, ...extra,
     });
     if (e) throw new Error(`finish_refund_processing 실패: ${e.message}`);
     return String(data);
@@ -79,7 +81,8 @@ export async function processRefund(refundId: string, account: RefundAccount | n
   }
 
   // live: 비밀값·상점 설정이 없으면 PG 를 부르지 않고 실패로 기록
-  if (!deps.apiSecret || !deps.storeId || !deps.getPayment) {
+  const env = parseEnv(deps.env);
+  if (!deps.apiSecret || !deps.storeId || !deps.getPayment || !env) {
     return finish(false, { p_error: "실환불 설정 누락(PG 호출 안 함)" });
   }
   const paymentId = String(c.portone_payment_id);
@@ -108,7 +111,7 @@ export async function processRefund(refundId: string, account: RefundAccount | n
   const before = typeof c.current_cancellable === "number" && p?.amount?.total ? p.amount.total - c.current_cancellable : null;
   const appliedNow = typeof cancelled === "number" && before != null && cancelled >= before + Number(c.amount);
   if (p && p.storeId === deps.storeId && (p.status === "CANCELLED" || p.status === "PARTIAL_CANCELLED") && appliedNow) {
-    return finish(true, { p_portone_status: p.status, p_cancelled_total: cancelled });
+    return finish(true, { p_portone_status: p.status, p_cancelled_total: cancelled, p_pg: pgSnapshot(p, env) });
   }
   log("refund live failed", { refundId, cancelError, status: p?.status ?? null });
   return finish(false, { p_error: cancelError ?? `PortOne 상태 확인 실패(${p?.status ?? "조회 불가"})` });

@@ -1779,7 +1779,8 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   // ===== 포트원(PortOne V2) 결제 =====
-  // 현재는 테스트 채널(KG이니시스 테스트)로 동작합니다. 실결제 전환 시 채널 키만 교체하세요.
+  // 상점 ID·채널 키·결제 환경은 서버 설정(payment_public_config)에서만 받습니다(REV-005).
+  // 서버 설정을 못 받거나 결제가 열려 있지 않으면(enabled=false) 결제를 시작하지 않습니다(카드 기본값으로 넘어가지 않음).
   // 보안 구조 (REV-001 / Issue #6):
   //  1) 결제 금액은 서버(DB 함수 create_payment_intent)가 견적의 정수 금액으로 계산해 기록합니다.
   //  2) 결제 후 브라우저는 paymentId 만 서버(Edge Function payment-complete)에 보내고,
@@ -1829,6 +1830,17 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  // 가상계좌 입금 안내: 서버가 결제한 본인에게만 그때그때 조회해 준 값. 저장하지 않는다.
+  function depositMessage(d) {
+    if (!d || !d.accountNumber) return '';
+    let when = '';
+    try { when = d.expiredAt ? new Date(d.expiredAt).toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' }) : ''; } catch (e) { when = ''; }
+    return '\n\n[입금 안내]\n은행: ' + (d.bank || '-') + '\n계좌: ' + d.accountNumber
+      + (d.remitteeName ? '\n예금주: ' + d.remitteeName : '') + (when ? '\n입금 기한: ' + when : '')
+      + '\n\n결제 금액과 같은 금액을 기한 안에 입금해주세요. 기한이 지난 입금은 자동 매칭되지 않고 확인 후 환불됩니다.'
+      + '\n입금 안내는 마이페이지 > 신청 내역의 "결제 확인"으로 다시 볼 수 있습니다.';
+  }
+
   async function handleConfirmResult(paymentId, res) {
     const result = res && res.result;
     if (result === 'matched' || result === 'already_paid') {
@@ -1838,7 +1850,7 @@ document.addEventListener('DOMContentLoaded', () => {
     }
     if (result === 'issued' || result === 'already_issued') {
       forgetPendingPayment(paymentId);
-      alert((res && res.message) || '가상계좌가 발급되었습니다. 입금이 확인되면 매칭이 확정됩니다.');
+      alert(((res && res.message) || '가상계좌가 발급되었습니다. 입금이 확인되면 매칭이 확정됩니다.') + depositMessage(res && res.deposit));
       return false;
     }
     if (result === 'failed' || result === 'not_found') forgetPendingPayment(paymentId);
@@ -1850,7 +1862,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // 결제수단 고르기: 하나뿐이면 바로 사용
   function choosePayMethod(methods) {
     const list = (methods || []).filter(m => PAY_METHOD_LABELS[m]);
-    if (list.length <= 1) return Promise.resolve(list[0] || 'CARD');
+    if (list.length === 0) return Promise.resolve(null);
+    if (list.length === 1) return Promise.resolve(list[0]);
     return new Promise(resolve => {
       const wrap = document.createElement('div');
       wrap.id = 'payMethodChooser';
@@ -1871,34 +1884,42 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function startPayment(requestId) {
-    if (!window.PortOne || !window.PORTONE_STORE_ID || !window.PORTONE_CHANNEL_KEY) {
+    if (!window.PortOne) {
       alert('결제 모듈을 불러오지 못했습니다. 잠시 후 다시 시도해주세요.');
       return;
     }
-    // 0) 결제수단: 서버 설정에 허용된 수단만 보여줌 (서버가 다시 검증)
-    let payCfg = { methods: ['CARD'], virtual_account_valid_hours: 24 };
-    const { data: cfgData, error: cfgErr } = await supabaseClient.rpc('payment_public_config');
-    const serverCfg = !cfgErr && cfgData && Array.isArray(cfgData.methods) && cfgData.methods.length > 0;
-    if (serverCfg) payCfg = cfgData;
+    // 0) 서버 결제 설정(fail-closed): 결제 환경·상점·채널 키·허용 수단을 모두 서버에서 받음. 하나라도 없으면 중단
+    let payCfg = null;
+    try {
+      const { data, error } = await supabaseClient.rpc('payment_public_config');
+      if (!error && data && data.enabled === true && typeof data.store_id === 'string' && data.store_id
+          && typeof data.channel_key === 'string' && data.channel_key
+          && (data.environment === 'test' || data.environment === 'live')
+          && Array.isArray(data.methods) && data.methods.length > 0) payCfg = data;
+    } catch (e) { payCfg = null; }
+    if (!payCfg) {
+      alert('지금은 온라인 결제를 진행할 수 없습니다. (결제 설정을 확인하지 못함)\n잠시 후 다시 시도하거나 고객센터로 문의해주세요.');
+      return;
+    }
     const payMethod = await choosePayMethod(payCfg.methods);
     if (!payMethod) return;
-    // 1) 서버가 금액을 계산하고 paymentId 를 발급 (결제수단 기능이 없는 서버면 예전 방식: 카드)
-    const intentArgs = serverCfg ? { p_request_id: requestId, p_pay_method: payMethod } : { p_request_id: requestId };
-    const { data: intentRows, error: intentErr } = await supabaseClient.rpc('create_payment_intent', intentArgs);
+    // 1) 서버가 금액을 계산하고 paymentId 를 발급 (서버가 결제 환경·수단을 다시 검증)
+    const { data: intentRows, error: intentErr } = await supabaseClient.rpc('create_payment_intent', { p_request_id: requestId, p_pay_method: payMethod });
     const intent = Array.isArray(intentRows) ? intentRows[0] : intentRows;
     if (intentErr || !intent || !intent.payment_id) {
       alert('결제를 시작할 수 없습니다.\n' + ((intentErr && intentErr.message) || ''));
       return;
     }
-    if (!window.confirm(describePaymentBreakdown(intent) + '\n결제수단: ' + (PAY_METHOD_LABELS[payMethod] || payMethod)
+    if (!window.confirm((payCfg.environment === 'test' ? '[테스트 결제] 실제 서비스 매칭·정산에 사용되지 않는 테스트 환경입니다.\n\n' : '')
+      + describePaymentBreakdown(intent) + '\n결제수단: ' + (PAY_METHOD_LABELS[payMethod] || payMethod)
       + (payMethod === 'VIRTUAL_ACCOUNT' ? '\n가상계좌는 발급 후 입금이 확인되어야 매칭이 확정됩니다.' : '') + '\n\n결제를 진행할까요?')) return;
 
     // 2) 모바일 리디렉트 대비 기록 (없어져도 서버·웹훅으로 확정되므로 보조 수단)
     rememberPendingPayment({ requestId, paymentId: intent.payment_id });
 
     const response = await PortOne.requestPayment({
-      storeId: window.PORTONE_STORE_ID,
-      channelKey: window.PORTONE_CHANNEL_KEY,
+      storeId: payCfg.store_id,
+      channelKey: payCfg.channel_key,
       paymentId: intent.payment_id,
       orderName: intent.order_name,
       totalAmount: intent.amount,

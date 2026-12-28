@@ -5,10 +5,14 @@
 // 필요한 환경변수 (Supabase 대시보드 > Edge Functions > Secrets, 코드·저장소에 넣지 말 것)
 //   PORTONE_API_SECRET   PortOne 콘솔 > 결제 연동 > API Secret (V2)
 //   PORTONE_STORE_ID     (필수) 상점 ID. 없으면 결제 확인을 진행하지 않음(차단)
+//   PORTONE_ENV          (필수) test | live. DB app_settings.payment_environment 와 같아야 확정됨
+//                        (테스트 프로젝트 = test, 운영 = 대표 승인 전까지 설정하지 않음 → 전부 차단)
+// 응답에는 결과 코드·안내 문구만 담고 PG 원문 응답·카드/고객 정보는 넣지 않는다.
+// 가상계좌 입금 안내(은행·계좌번호·예금주·기한)는 결제한 본인에게만, 그때그때 조회해 전달하고 저장하지 않는다.
 //   SUPABASE_URL / SUPABASE_ANON_KEY / SUPABASE_SERVICE_ROLE_KEY  (Supabase 가 자동 제공)
 // =====================================================================
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { getPortOnePayment, isValidPaymentId, PortOneApiError, syncPayment } from "../_shared/portone.ts";
+import { ConfigError, depositInfo, getPortOnePayment, isValidPaymentId, PortOneApiError, syncPaymentDetailed } from "../_shared/portone.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -51,7 +55,8 @@ Deno.serve(async (req) => {
   const anonKey = Deno.env.get("SUPABASE_ANON_KEY");
   const serviceKey = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY");
   const storeId = Deno.env.get("PORTONE_STORE_ID");
-  if (!storeId || !apiSecret || !supabaseUrl || !anonKey || !serviceKey) {
+  const env = Deno.env.get("PORTONE_ENV");
+  if (!env || !storeId || !apiSecret || !supabaseUrl || !anonKey || !serviceKey) {
     console.error("payment-complete: 환경변수 누락");
     return json({ error: "server_not_configured" }, 500);
   }
@@ -82,6 +87,7 @@ Deno.serve(async (req) => {
   if (rowError) return json({ error: "db_error" }, 500);
   // 본인 결제가 아니면 관리자만 허용 (관리자 화면의 "PG 상태 재확인")
   let allowed = !!row && row.user_id === userData.user.id;
+  const isOwner = allowed;
   if (row && !allowed) {
     const { data: me } = await admin.from("profiles").select("is_admin").eq("id", userData.user.id).maybeSingle();
     allowed = !!me?.is_admin;
@@ -90,17 +96,23 @@ Deno.serve(async (req) => {
 
   // 4) PortOne 조회 → DB 에서 원자적 확정
   try {
-    const result = await syncPayment(paymentId, {
+    const { result, payment } = await syncPaymentDetailed(paymentId, {
       getPayment: (id) => getPortOnePayment(id, apiSecret),
       rpc: (fn, args) => admin.rpc(fn, args),
       expectedStoreId: storeId,
+      env,
     });
     if (["amount_mismatch", "duplicate_paid", "needs_review", "store_mismatch", "invalid_state", "partially_refunded"].includes(result)) {
       console.warn("payment-complete: 확인 필요", { paymentId, result });
     }
-    return json({ result, requestId: row.request_id, message: MESSAGES[result] ?? "" });
+    const deposit = isOwner && (result === "issued" || result === "already_issued") ? depositInfo(payment) : null;
+    return json({ result, requestId: row.request_id, message: MESSAGES[result] ?? "", ...(deposit ? { deposit } : {}) });
   } catch (e) {
-    console.error("payment-complete 오류", paymentId, e);
+    if (e instanceof ConfigError) {
+      console.error("payment-complete 설정 오류", e.message);
+      return json({ result: "retry", message: "결제 확인을 진행할 수 없습니다. 고객센터로 문의해주세요." }, 503);
+    }
+    console.error("payment-complete 오류", paymentId, e instanceof Error ? e.message : "unknown");
     const status = e instanceof PortOneApiError && e.httpStatus < 500 ? 502 : 503;
     return json({ result: "retry", message: "결제 확인 중 일시적인 문제가 발생했습니다. 잠시 후 다시 확인해주세요." }, status);
   }

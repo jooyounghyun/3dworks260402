@@ -80,6 +80,27 @@ select t.expect_error(format($$insert into public.offers (request_id, company_id
   '42501', '[차단] 마감된 의뢰에 새 견적 제출');
 commit;
 
+-- REV-005: 결제 환경 기본값(disabled)에서는 결제 준비 자체가 막힌다 (운영 프로젝트 상태)
+select t.eq(public.payment_environment(), 'disabled', '[격리] 결제 환경 기본값 = disabled');
+select t.eq((public.payment_public_config() ->> 'enabled')::boolean, false, '[격리] disabled 면 화면 설정 enabled=false');
+select t.ok(public.payment_public_config() -> 'channel_key' = 'null'::jsonb, '[격리] disabled 면 채널 키도 내려주지 않음');
+begin;
+set local role authenticated;
+set local request.jwt.claim.sub = '00000000-0000-0000-0000-00000000000c';
+select t.expect_error(format($$select * from public.create_payment_intent(%L)$$, :R1),
+  '55000', '[격리] 결제 환경 disabled 에서 결제 준비 차단 (LIVE OFF 만으로 TEST 결제 허용 안 함)');
+rollback;
+-- 환경만 test 이고 채널 설정이 비어 있어도 차단
+insert into public.app_settings (key, value) values ('payment_environment', '"test"') on conflict (key) do update set value = excluded.value;
+begin;
+set local role authenticated;
+set local request.jwt.claim.sub = '00000000-0000-0000-0000-00000000000c';
+select t.expect_error(format($$select * from public.create_payment_intent(%L)$$, :R1),
+  '55000', '[격리] 허용 채널(상점·채널 키·PG사) 미설정이면 결제 준비 차단');
+rollback;
+-- 이하 격리 테스트 환경(가짜 상점·채널 키)
+select t.use_payment_env('test');
+
 -- ---------- 4. 결제 준비: 금액은 서버가 계산 ----------
 begin;
 set local role authenticated;
@@ -117,9 +138,9 @@ select t.expect_error($$insert into public.payments (payment_id, request_id, use
   '42501', '[차단] 브라우저가 payments 직접 기록');
 select t.expect_error($$update public.payments set amount = 100$$,
   '42501', '[차단] 브라우저가 결제 금액 수정');
-select t.expect_error($$select public.confirm_payment_match((select payment_id from intents where label='A'), 1100000, 'KRW', 'tx', 'PAID')$$,
+select t.expect_error($$select public.confirm_payment_match((select payment_id from intents where label='A'), 1100000, 'KRW', 'tx', 'PAID', t.pg((select payment_id from intents where label='A')))$$,
   '42501', '[차단] 브라우저가 결제 확정 함수 직접 호출');
-select t.expect_error($$select public.mark_payment_failed((select payment_id from intents where label='A'), 'FAILED')$$,
+select t.expect_error($$select public.mark_payment_failed((select payment_id from intents where label='A'), 'FAILED', null, t.pg((select payment_id from intents where label='A')))$$,
   '42501', '[차단] 브라우저가 결제 실패 함수 직접 호출');
 commit;
 
@@ -132,21 +153,21 @@ rollback;
 -- ---------- 5. 서버 검증 후 원자적 확정 (service_role = Edge Function) ----------
 begin;
 set local role service_role;
-select t.eq(public.confirm_payment_match((select payment_id from intents where label='A'), 1100, 'KRW', 'tx-a', 'PAID'),
+select t.eq(public.confirm_payment_match((select payment_id from intents where label='A'), 1100, 'KRW', 'tx-a', 'PAID', t.pg((select payment_id from intents where label='A'))),
   'amount_mismatch', '[검증] PortOne 실제 결제 금액이 다르면(1,100원) 확정 거부');
 select t.eq((select status from public.work_requests where id = :R1), 'payment_pending', '[검증] 금액 불일치 시 의뢰는 매칭되지 않음');
-select t.eq(public.confirm_payment_match((select payment_id from intents where label='B'), 1100000, 'USD', 'tx-b', 'PAID'),
+select t.eq(public.confirm_payment_match((select payment_id from intents where label='B'), 1100000, 'USD', 'tx-b', 'PAID', t.pg((select payment_id from intents where label='B'))),
   'amount_mismatch', '[검증] 통화가 KRW 가 아니면 확정 거부');
-select t.eq(public.confirm_payment_match((select payment_id from intents where label='C'), 1100000, 'KRW', 'tx-c', 'PAID'),
+select t.eq(public.confirm_payment_match((select payment_id from intents where label='C'), 1100000, 'KRW', 'tx-c', 'PAID', t.pg((select payment_id from intents where label='C'))),
   'matched', '[검증] 금액·통화 일치 → 매칭 확정');
 select t.eq((select status from public.work_requests where id = :R1), 'matched', '[검증] 의뢰 상태 matched');
 select t.eq((select status from public.payments where payment_id = (select payment_id from intents where label='C')), 'paid', '[검증] 결제 상태 paid');
-select t.eq(public.confirm_payment_match((select payment_id from intents where label='C'), 1100000, 'KRW', 'tx-c', 'PAID'),
+select t.eq(public.confirm_payment_match((select payment_id from intents where label='C'), 1100000, 'KRW', 'tx-c', 'PAID', t.pg((select payment_id from intents where label='C'))),
   'already_paid', '[멱등] 같은 paymentId 재확정 → already_paid (브라우저 복귀 + 웹훅 중복)');
 select t.eq((select count(*) from public.payments where request_id = :R1 and status = 'paid'), 1::bigint, '[멱등] 확정 결제는 1건뿐');
-select t.eq(public.confirm_payment_match('pay-does-not-exist', 1000, 'KRW', 'tx', 'PAID'), 'not_found', '[검증] 모르는 paymentId → not_found');
-select t.eq(public.mark_payment_failed('pay-does-not-exist', 'FAILED'), 'not_found', '[검증] 모르는 paymentId 실패 처리 → not_found');
-select t.eq(public.mark_payment_failed((select payment_id from intents where label='C'), 'CANCELLED'), 'unchanged',
+select t.eq(public.confirm_payment_match('pay-does-not-exist', 1000, 'KRW', 'tx', 'PAID', t.pg('pay-does-not-exist')), 'not_found', '[검증] 모르는 paymentId → not_found');
+select t.eq(public.mark_payment_failed('pay-does-not-exist', 'FAILED', null, t.pg('pay-does-not-exist')), 'not_found', '[검증] 모르는 paymentId 실패 처리 → not_found');
+select t.eq(public.mark_payment_failed((select payment_id from intents where label='C'), 'CANCELLED', null, t.pg((select payment_id from intents where label='C'))), 'unchanged',
   '[검증] 확정된 결제는 실패 처리로 덮어쓰지 않음');
 commit;
 
@@ -170,13 +191,13 @@ commit;
 
 begin;
 set local role service_role;
-select t.eq(public.mark_payment_failed((select payment_id from intents where label='R3-1'), 'FAILED', '카드 한도 초과'),
+select t.eq(public.mark_payment_failed((select payment_id from intents where label='R3-1'), 'FAILED', '카드 한도 초과', t.pg((select payment_id from intents where label='R3-1'))),
   'marked', '[실패] 결제 실패 기록');
 select t.eq((select status from public.payments where payment_id = (select payment_id from intents where label='R3-1')), 'failed', '[실패] 상태 failed');
 select t.eq((select status from public.work_requests where id = :R3), 'payment_pending', '[실패] 실패 시 의뢰는 결제 대기 유지');
-select t.eq(public.confirm_payment_match((select payment_id from intents where label='R3-1'), 300000, 'KRW', 'tx-r3-1', 'PAID'),
+select t.eq(public.confirm_payment_match((select payment_id from intents where label='R3-1'), 300000, 'KRW', 'tx-r3-1', 'PAID', t.pg((select payment_id from intents where label='R3-1'))),
   'matched', '[실패→재확인] 나중에 PortOne 이 PAID 로 확인되면 확정');
-select t.eq(public.confirm_payment_match((select payment_id from intents where label='R3-2'), 300000, 'KRW', 'tx-r3-2', 'PAID'),
+select t.eq(public.confirm_payment_match((select payment_id from intents where label='R3-2'), 300000, 'KRW', 'tx-r3-2', 'PAID', t.pg((select payment_id from intents where label='R3-2'))),
   'duplicate_paid', '[이중 결제] 같은 의뢰의 두 번째 결제는 확정하지 않고 duplicate_paid(환불 대상) 표시');
 select t.eq((select count(*) from public.payments where request_id = :R3 and status = 'paid'), 1::bigint, '[이중 결제] 확정 결제 1건 유지');
 commit;
@@ -191,7 +212,7 @@ commit;
 update public.offers set status = 'selected' where request_id = :R4;   -- postgres(관리자 SQL) 로 선택 추가
 begin;
 set local role service_role;
-select t.eq(public.confirm_payment_match((select payment_id from intents where label='R4'), 170000, 'KRW', 'tx-r4', 'PAID'),
+select t.eq(public.confirm_payment_match((select payment_id from intents where label='R4'), 170000, 'KRW', 'tx-r4', 'PAID', t.pg((select payment_id from intents where label='R4'))),
   'needs_review', '[검증] 결제 준비 후 선택 견적이 바뀌면 needs_review (자동 확정 안 함)');
 select t.eq((select status from public.work_requests where id = :R4), 'payment_pending', '[검증] needs_review 시 의뢰 미확정');
 commit;

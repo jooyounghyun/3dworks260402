@@ -12,8 +12,7 @@ window.supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON
 const supabaseClient = window.supabaseClient;
 
 // ============================================================
-// 포트원(PortOne V2) 결제 설정 — 둘 다 브라우저에 노출돼도 되는 공개 값입니다.
-// 지금은 KG이니시스 "테스트" 채널입니다. (실결제 전환 시 실연동 채널 키로 교체)
+// 포트원(PortOne V2) 결제 설정은 여기 두지 않습니다 (REV-005).
+// 상점 ID·채널 키·결제 환경(disabled | test | live)은 서버 설정(app_settings, payment_public_config)에서만 받고,
+// 서버 설정을 받지 못하면 결제를 시작하지 않습니다(fail-closed).
 // ============================================================
-window.PORTONE_STORE_ID = "store-059826b6-5ec1-4476-912d-51e4f3006da2";
-window.PORTONE_CHANNEL_KEY = "channel-key-a0db44f0-d87a-4ef5-8470-76ac2453bcf1";

@@ -3,8 +3,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  checkWebhook,
   ConfigError,
+  depositInfo,
   getPortOnePayment,
+  parseWebhookEvent,
+  pgSnapshot,
+  reconcilePayments,
   isValidPaymentId,
   methodCode,
   paymentIdFromWebhook,
@@ -34,13 +39,15 @@ const paid = (over: Partial<PortOnePayment> = {}): PortOnePayment => ({
   currency: "KRW",
   amount: { total: 1100000 },
   method: { type: "PaymentMethodCard" },
-  channel: { type: "TEST", pgProvider: "INICIS_V2" },
+  channel: { type: "TEST", key: "channel-key-test", pgProvider: "INICIS_V2", pgMerchantId: "INIpayTest" },
+  paidAt: "2026-12-28T01:00:00Z",
+  pgResponse: "{\"raw\":\"원문 PG 응답\"}",
   ...over,
 });
 
 test("PAID: PortOne 이 알려준 실제 금액·통화를 DB 확정 함수에 넘긴다(브라우저 값 사용 안 함)", async () => {
   const { rpc, calls } = fakeRpc("matched");
-  const r = await syncPayment(PID, { getPayment: async () => paid(), rpc, expectedStoreId: "store-1" });
+  const r = await syncPayment(PID, { getPayment: async () => paid(), rpc, expectedStoreId: "store-1", env: "test" });
   assert.equal(r, "matched");
   assert.equal(calls.length, 1);
   assert.equal(calls[0].fn, "confirm_payment_match");
@@ -50,32 +57,37 @@ test("PAID: PortOne 이 알려준 실제 금액·통화를 DB 확정 함수에 �
     p_currency: "KRW",
     p_pg_tx_id: "tx-1",
     p_portone_status: "PAID",
-    p_method: "CARD",
-    p_channel_type: "TEST",
+    p_pg: {
+      env: "test", id: PID, store_id: "store-1", channel_type: "TEST", channel_key: "channel-key-test",
+      pg_provider: "INICIS_V2", method: "CARD", paid_at: "2026-12-28T01:00:00Z",
+      va_expires_at: null, va_issued_at: null, va_bank: null,
+    },
   });
+  // PG 원문 응답은 DB 로 넘기지 않는다
+  assert.ok(!JSON.stringify(calls[0].args).includes("원문"));
 });
 
 test("PAID 인데 DB 가 금액 불일치를 돌려주면 그대로 amount_mismatch", async () => {
   const { rpc } = fakeRpc("amount_mismatch");
-  assert.equal(await syncPayment(PID, { getPayment: async () => paid({ amount: { total: 85 } }), rpc, expectedStoreId: "store-1" }), "amount_mismatch");
+  assert.equal(await syncPayment(PID, { getPayment: async () => paid({ amount: { total: 85 } }), rpc, expectedStoreId: "store-1", env: "test" }), "amount_mismatch");
 });
 
 test("금액이 정수가 아니면 null 로 넘겨 DB 가 불일치로 처리하게 한다", async () => {
   const { rpc, calls } = fakeRpc("amount_mismatch");
-  await syncPayment(PID, { getPayment: async () => paid({ amount: { total: 1.5 } }), rpc, expectedStoreId: "store-1" });
+  await syncPayment(PID, { getPayment: async () => paid({ amount: { total: 1.5 } }), rpc, expectedStoreId: "store-1", env: "test" });
   assert.equal(calls[0].args.p_paid_amount, null);
 });
 
 test("다른 상점(storeId) 결제는 확정하지 않는다", async () => {
   const { rpc, calls } = fakeRpc();
-  const r = await syncPayment(PID, { getPayment: async () => paid({ storeId: "store-evil" }), rpc, expectedStoreId: "store-1" });
+  const r = await syncPayment(PID, { getPayment: async () => paid({ storeId: "store-evil" }), rpc, expectedStoreId: "store-1", env: "test" });
   assert.equal(r, "store_mismatch");
   assert.equal(calls.length, 0);
 });
 
 test("FAILED 는 실패로 기록, 매칭 확정 함수는 호출하지 않는다", async () => {
   const { rpc, calls } = fakeRpc("marked");
-  const r = await syncPayment(PID, { getPayment: async () => paid({ status: "FAILED", failure: { reason: "한도 초과" } }), rpc, expectedStoreId: "store-1" });
+  const r = await syncPayment(PID, { getPayment: async () => paid({ status: "FAILED", failure: { reason: "한도 초과" } }), rpc, expectedStoreId: "store-1", env: "test" });
   assert.equal(r, "failed");
   assert.equal(calls.length, 1);
   assert.equal(calls[0].fn, "mark_payment_failed");
@@ -85,7 +97,7 @@ test("FAILED 는 실패로 기록, 매칭 확정 함수는 호출하지 않는�
 test("CANCELLED / PARTIAL_CANCELLED 는 PortOne 취소 금액으로 환불 기록", async () => {
   for (const [status, dbResult] of [["CANCELLED", "refunded"], ["PARTIAL_CANCELLED", "partially_refunded"]]) {
     const { rpc, calls } = fakeRpc(dbResult);
-    const r = await syncPayment(PID, { getPayment: async () => paid({ status, amount: { total: 1100000, cancelled: 500000 } }), rpc, expectedStoreId: "store-1" });
+    const r = await syncPayment(PID, { getPayment: async () => paid({ status, amount: { total: 1100000, cancelled: 500000 } }), rpc, expectedStoreId: "store-1", env: "test" });
     assert.equal(r, dbResult);
     assert.equal(calls.length, 1);
     assert.equal(calls[0].fn, "record_pg_cancellation");
@@ -97,7 +109,7 @@ test("CANCELLED / PARTIAL_CANCELLED 는 PortOne 취소 금액으로 환불 기�
 test("READY / PAY_PENDING 은 확정도 실패도 하지 않는다", async () => {
   for (const status of ["READY", "PAY_PENDING", "PENDING"]) {
     const { rpc, calls } = fakeRpc();
-    assert.equal(await syncPayment(PID, { getPayment: async () => paid({ status }), rpc, expectedStoreId: "store-1" }), "pending");
+    assert.equal(await syncPayment(PID, { getPayment: async () => paid({ status }), rpc, expectedStoreId: "store-1", env: "test" }), "pending");
     assert.equal(calls.length, 0);
   }
 });
@@ -106,22 +118,24 @@ test("가상계좌 발급: 결제 확정이 아니라 발급 기록 함수만 �
   const { rpc, calls } = fakeRpc("issued");
   const r = await syncPayment(PID, {
     getPayment: async () => paid({ status: "VIRTUAL_ACCOUNT_ISSUED", method: { type: "PaymentMethodVirtualAccount", expiredAt: "2026-12-26T15:00:00Z", bank: "SHINHAN" } }),
-    rpc, expectedStoreId: "store-1",
+    rpc, expectedStoreId: "store-1", env: "test",
   });
   assert.equal(r, "issued");
   assert.equal(calls.length, 1);
   assert.equal(calls[0].fn, "record_virtual_account_issued");
-  assert.deepEqual(calls[0].args, {
-    p_payment_id: PID, p_amount: 1100000, p_currency: "KRW",
-    p_expires_at: "2026-12-26T15:00:00Z", p_bank: "SHINHAN", p_channel_type: "TEST",
-  });
+  assert.equal(calls[0].args.p_amount, 1100000);
+  const pg = calls[0].args.p_pg as Record<string, unknown>;
+  assert.equal(pg.method, "VIRTUAL_ACCOUNT");
+  assert.equal(pg.va_expires_at, "2026-12-26T15:00:00Z");
+  assert.equal(pg.va_bank, "SHINHAN");
+  assert.equal(pg.channel_type, "TEST");
 });
 
 test("결제수단·채널을 PortOne 값으로 DB 에 넘겨 결제 준비 때와 비교하게 한다(LIVE·알 수 없는 수단 포함)", async () => {
   const { rpc, calls } = fakeRpc("needs_review");
-  await syncPayment(PID, { getPayment: async () => paid({ channel: { type: "LIVE" }, method: { type: "PaymentMethodTransfer" } }), rpc, expectedStoreId: "store-1" });
-  assert.equal(calls[0].args.p_channel_type, "LIVE");
-  assert.equal(calls[0].args.p_method, "TRANSFER");
+  await syncPayment(PID, { getPayment: async () => paid({ channel: { type: "LIVE" }, method: { type: "PaymentMethodTransfer" } }), rpc, expectedStoreId: "store-1", env: "test" });
+  assert.equal((calls[0].args.p_pg as Record<string, unknown>).channel_type, "LIVE");
+  assert.equal((calls[0].args.p_pg as Record<string, unknown>).method, "TRANSFER");
   assert.equal(methodCode(paid({ method: { type: "PaymentMethodEasyPay" } })), "UNKNOWN");
   assert.equal(methodCode(paid({ method: undefined })), "UNKNOWN");
 });
@@ -129,21 +143,21 @@ test("결제수단·채널을 PortOne 값으로 DB 에 넘겨 결제 준비 때�
 test("상점 ID 설정이 없으면 PortOne 조회 없이 차단, PortOne 응답에 상점 ID 가 없어도 확정 안 함", async () => {
   const { rpc, calls } = fakeRpc();
   let fetched = 0;
-  await assert.rejects(syncPayment(PID, { getPayment: async () => { fetched++; return paid(); }, rpc, expectedStoreId: undefined }), ConfigError);
+  await assert.rejects(syncPayment(PID, { getPayment: async () => { fetched++; return paid(); }, rpc, expectedStoreId: undefined, env: "test" }), ConfigError);
   assert.equal(fetched, 0);
-  assert.equal(await syncPayment(PID, { getPayment: async () => paid({ storeId: undefined }), rpc, expectedStoreId: "store-1" }), "store_mismatch");
+  assert.equal(await syncPayment(PID, { getPayment: async () => paid({ storeId: undefined }), rpc, expectedStoreId: "store-1", env: "test" }), "store_mismatch");
   assert.equal(calls.length, 0);
 });
 
 test("PortOne 에 없는 결제는 not_found", async () => {
   const { rpc, calls } = fakeRpc();
-  assert.equal(await syncPayment(PID, { getPayment: async () => null, rpc, expectedStoreId: "store-1" }), "not_found");
+  assert.equal(await syncPayment(PID, { getPayment: async () => null, rpc, expectedStoreId: "store-1", env: "test" }), "not_found");
   assert.equal(calls.length, 0);
 });
 
 test("DB 오류는 예외로 올려 재시도(웹훅 5xx)되게 한다", async () => {
   const rpc: RpcLike = async () => ({ data: null, error: { message: "connection" } });
-  await assert.rejects(syncPayment(PID, { getPayment: async () => paid(), rpc, expectedStoreId: "store-1" }));
+  await assert.rejects(syncPayment(PID, { getPayment: async () => paid(), rpc, expectedStoreId: "store-1", env: "test" }));
 });
 
 test("결제 단건 조회: URL·인증 헤더 형식, 404 → null, 5xx → 예외", async () => {
@@ -191,4 +205,132 @@ test("웹훅 본문에서는 paymentId 만 꺼낸다", () => {
   assert.equal(paymentIdFromWebhook({ type: "BillingKey.Issued", data: { billingKey: "x" } }), null);
   assert.equal(paymentIdFromWebhook(null), null);
   assert.equal(paymentIdFromWebhook("x"), null);
+});
+
+// ---------------------------------------------------------------------
+// REV-005
+// ---------------------------------------------------------------------
+test("PORTONE_ENV 가 없거나 이상하면 PortOne 조회 없이 차단(ConfigError)", async () => {
+  for (const env of [undefined, "", "prod", "LIVE"]) {
+    const { rpc, calls } = fakeRpc();
+    let fetched = 0;
+    await assert.rejects(syncPayment(PID, { getPayment: async () => { fetched++; return paid(); }, rpc, expectedStoreId: "store-1", env }), ConfigError);
+    assert.equal(fetched, 0);
+    assert.equal(calls.length, 0);
+  }
+});
+
+test("모든 상태 경로(PAID·발급·실패·취소·부분취소)에 같은 검증 정보(p_pg)를 넘긴다", async () => {
+  const cases: Array<[Partial<PortOnePayment>, string]> = [
+    [{ status: "PAID" }, "confirm_payment_match"],
+    [{ status: "VIRTUAL_ACCOUNT_ISSUED", method: { type: "PaymentMethodVirtualAccount", expiredAt: "2026-12-29T00:00:00Z" } }, "record_virtual_account_issued"],
+    [{ status: "FAILED" }, "mark_payment_failed"],
+    [{ status: "CANCELLED", amount: { total: 1100000, cancelled: 1100000 } }, "record_pg_cancellation"],
+    [{ status: "PARTIAL_CANCELLED", amount: { total: 1100000, cancelled: 100 } }, "record_pg_cancellation"],
+  ];
+  for (const [over, fn] of cases) {
+    const { rpc, calls } = fakeRpc("needs_review");
+    await syncPayment(PID, { getPayment: async () => paid(over), rpc, expectedStoreId: "store-1", env: "test" });
+    assert.equal(calls[0].fn, fn);
+    const pg = calls[0].args.p_pg as Record<string, unknown>;
+    assert.equal(pg.env, "test");
+    assert.equal(pg.id, PID);
+    assert.equal(pg.channel_key, "channel-key-test");
+    assert.equal(pg.pg_provider, "INICIS_V2");
+  }
+});
+
+test("실패 신호가 검증에서 걸리면 failed 가 아니라 needs_review 로 알린다", async () => {
+  const { rpc } = fakeRpc("needs_review");
+  assert.equal(await syncPayment(PID, { getPayment: async () => paid({ status: "FAILED" }), rpc, expectedStoreId: "store-1", env: "test" }), "needs_review");
+});
+
+test("검증 정보: PortOne 응답의 결제 ID·채널 값을 그대로 담고, 없거나 이상한 값은 null(→ DB 가 검토 처리)", () => {
+  const p = pgSnapshot(paid({ id: "pay-other", channel: { type: "SANDBOX", key: "" } }), "live");
+  assert.equal(p.id, "pay-other");
+  assert.equal(p.env, "live");
+  assert.equal(p.channel_type, null);
+  assert.equal(p.channel_key, null);
+  assert.equal(p.pg_provider, null);
+  const q = pgSnapshot(paid({ channel: undefined, paidAt: undefined }), "test");
+  assert.equal(q.channel_type, null);
+  assert.equal(q.paid_at, null);
+});
+
+test("가상계좌 입금 안내는 발급 상태에서만, 필요한 값만", () => {
+  const va = paid({ status: "VIRTUAL_ACCOUNT_ISSUED", method: { type: "PaymentMethodVirtualAccount", bank: "SHINHAN", accountNumber: "00000000000", remitteeName: "테스트", expiredAt: "2026-12-29T00:00:00Z" } });
+  assert.deepEqual(depositInfo(va), { bank: "SHINHAN", accountNumber: "00000000000", remitteeName: "테스트", expiredAt: "2026-12-29T00:00:00Z" });
+  assert.equal(depositInfo(paid()), null);
+  assert.equal(depositInfo(null), null);
+});
+
+test("웹훅 이벤트: 결제 이벤트만 처리, 형식 다름·다른 상점·결제 외 이벤트는 무시", () => {
+  assert.deepEqual(parseWebhookEvent({ type: "Transaction.Paid", data: { paymentId: PID, storeId: "store-1" } }, "store-1"), { kind: "payment", paymentId: PID, type: "Transaction.Paid" });
+  assert.equal(parseWebhookEvent({ type: "Transaction.Paid", data: { paymentId: PID, storeId: "store-x" } }, "store-1").kind, "ignore");
+  assert.equal(parseWebhookEvent({ type: "Transaction.Paid", data: { paymentId: "../x" } }, "store-1").kind, "ignore");
+  assert.equal(parseWebhookEvent({ type: "BillingKey.Issued", data: {} }, "store-1").kind, "ignore");
+  assert.equal(parseWebhookEvent([], "store-1").kind, "ignore");
+});
+
+test("웹훅 서명 실패 사유: 헤더·ID·시각 형식·미래 시각·본문 크기·형식 틀린 서명", async () => {
+  const secret = "whsec_" + Buffer.from("test-webhook-secret-32-bytes-long!").toString("base64");
+  const body = JSON.stringify({ type: "Transaction.Paid", data: { paymentId: PID } });
+  const now = 1_800_000_000;
+  const sig = await signWebhook(secret, "msg_1", String(now), body);
+  const h = (o: Record<string, string>) => new Headers({ "webhook-id": "msg_1", "webhook-timestamp": String(now), "webhook-signature": `v1,${sig}`, ...o });
+  assert.equal(await checkWebhook(secret, h({}), body, now), null);
+  assert.equal(await checkWebhook(secret, h({ "webhook-id": "msg 1" }), body, now), "bad_id");
+  assert.equal(await checkWebhook(secret, h({ "webhook-timestamp": "1.8e9" }), body, now), "bad_timestamp");
+  assert.equal(await checkWebhook(secret, h({}), body, now - 301), "timestamp_too_new");
+  assert.equal(await checkWebhook(secret, h({}), body, now + 301), "timestamp_too_old");
+  assert.equal(await checkWebhook(secret, h({ "webhook-signature": "v1,!!!notbase64" }), body, now), "no_matching_signature");
+  assert.equal(await checkWebhook(secret, h({ "webhook-signature": `v2,${sig}` }), body, now), "no_matching_signature");
+  assert.equal(await checkWebhook(secret, h({}), "x".repeat(64 * 1024 + 1), now), "body_too_large");
+  await assert.rejects(checkWebhook("whsec_###", h({}), body, now), ConfigError);
+});
+
+// 공식 SDK(@portone/server-sdk) 의 webhook.verify 와 같은 결과인지 교차 확인.
+// tests/run-all.sh 가 npm 레지스트리에서 SDK 를 받아 PORTONE_SDK_DIR 로 알려준다(받지 못하면 건너뜀).
+test("웹훅 서명 검증이 공식 SDK webhook.verify 와 같은 결과", async (t) => {
+  const dir = process.env.PORTONE_SDK_DIR;
+  if (!dir) { t.skip("PORTONE_SDK_DIR 없음: SDK 교차 확인 건너뜀"); return; }
+  const sdk = await import(`${dir}/dist/webhook.mjs`);
+  const secret = "whsec_" + Buffer.from("cross-check-secret-for-tests-0001").toString("base64");
+  const now = Math.floor(Date.now() / 1000);
+  const body = JSON.stringify({ type: "Transaction.Paid", timestamp: new Date().toISOString(), data: { paymentId: PID, storeId: "store-1", transactionId: "t" } });
+  const sig = await signWebhook(secret, "msg_x", String(now), body);
+  const cases: Array<[string, Record<string, string>, string]> = [
+    ["정상", { "webhook-id": "msg_x", "webhook-timestamp": String(now), "webhook-signature": `v1,${sig}` }, body],
+    ["여러 서명", { "webhook-id": "msg_x", "webhook-timestamp": String(now), "webhook-signature": `v1,AAAA v1,${sig}` }, body],
+    ["본문 변조", { "webhook-id": "msg_x", "webhook-timestamp": String(now), "webhook-signature": `v1,${sig}` }, body + " "],
+    ["ID 변조", { "webhook-id": "msg_y", "webhook-timestamp": String(now), "webhook-signature": `v1,${sig}` }, body],
+    ["오래됨", { "webhook-id": "msg_x", "webhook-timestamp": String(now - 400), "webhook-signature": `v1,${sig}` }, body],
+    ["미래", { "webhook-id": "msg_x", "webhook-timestamp": String(now + 400), "webhook-signature": `v1,${sig}` }, body],
+    ["헤더 누락", { "webhook-id": "msg_x", "webhook-timestamp": String(now) }, body],
+  ];
+  for (const [label, headers, b] of cases) {
+    let sdkOk = true;
+    try { await sdk.verify(secret, b, headers); } catch { sdkOk = false; }
+    const ours = await verifyWebhook(secret, new Headers(headers), b, now);
+    assert.equal(ours, sdkOk, label);
+  }
+});
+
+test("웹훅 유실 재조회: 만료 처리 → 대상 결제를 하나씩 재조회, 한 건 오류가 나머지를 막지 않음", async () => {
+  const PID2 = "pay-ffffffffffffffffffffffffffffffff";
+  const calls: string[] = [];
+  const rpc: RpcLike = async (fn, args) => {
+    calls.push(fn);
+    if (fn === "expire_virtual_accounts") return { data: 1, error: null };
+    if (fn === "payments_to_reconcile") return { data: [{ payment_id: PID, status: "ready" }, { payment_id: PID2, status: "virtual_account_issued" }, { payment_id: "../x" }], error: null };
+    if (fn === "confirm_payment_match") return { data: (args.p_payment_id === PID ? "matched" : "needs_review"), error: null };
+    return { data: null, error: null };
+  };
+  const r = await reconcilePayments({
+    getPayment: async (id) => { if (id === PID2) throw new Error("PortOne 503"); return paid(); },
+    rpc, expectedStoreId: "store-1", env: "test",
+  });
+  assert.deepEqual(r, { checked: 3, results: { matched: 1 }, errors: 1 });
+  assert.deepEqual(calls, ["expire_virtual_accounts", "payments_to_reconcile", "confirm_payment_match"]);
+  await assert.rejects(reconcilePayments({ getPayment: async () => null, rpc, expectedStoreId: "store-1", env: undefined }), ConfigError);
 });
