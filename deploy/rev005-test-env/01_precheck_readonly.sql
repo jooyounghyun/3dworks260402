@@ -30,7 +30,7 @@ select to_regclass('public.payments') as payments, to_regclass('public.settlemen
 -- select key, value from public.app_settings where key in ('payment_environment', 'payment_channel', 'payment_methods_enabled', 'refunds_live_enabled', 'payouts_enabled');
 
 -- H. Storage: chat-attachments 버킷(비공개)과 storage.objects 정책
-select id, public from storage.buckets where id in ('chat-attachments', 'request-photos');
+select id, public from storage.buckets where id in ('chat-attachments', 'work-photos', 'portfolio-photos');
 select policyname, cmd, roles, qual, with_check from pg_policies where schemaname = 'storage' and tablename = 'objects' order by policyname;
 
 -- I. 데이터 규모(운영 데이터 복사 금지 확인용: 테스트 프로젝트는 0 또는 가짜 데이터만)

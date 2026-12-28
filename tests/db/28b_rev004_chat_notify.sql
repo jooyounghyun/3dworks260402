@@ -83,6 +83,8 @@ rollback;
 
 -- ---------- 5. 알림함은 항상, 푸시는 동의한 경우만 ----------
 delete from public.notification_preferences where user_id in (:B1, :C);
+-- 앞 테스트(28)에서 B1 이 푸시를 켠 채로 같은 시간 묶음에 대기열이 생겼을 수 있으므로 이 방의 이전 알림을 비우고 시작
+delete from public.notification_outbox where user_id = :B1 and idempotency_key like 'chat:70000000%';
 begin;
 set local role authenticated;
 set local request.jwt.claim.sub = '00000000-0000-0000-0000-00000000000c';
