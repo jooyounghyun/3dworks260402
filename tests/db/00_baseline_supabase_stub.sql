@@ -83,6 +83,9 @@ create table public.work_requests (
   photo_urls text[],
   created_at timestamptz default now()
 );
+-- 운영 제약(REV-005 확인): 5개 값만 허용, disputed 없음
+alter table public.work_requests add constraint work_requests_status_check
+  check (status in ('pending', 'payment_pending', 'matched', 'completed', 'cancelled'));
 alter table public.work_requests enable row level security;
 create policy wr_owner_all on public.work_requests for all to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid());
 create policy wr_read_pending on public.work_requests for select to authenticated using (status = 'pending');
@@ -124,3 +127,18 @@ create table public.messages (
 alter table public.messages enable row level security;
 create policy messages_legacy_open on public.messages for all to authenticated using (true) with check (true);
 grant select, insert, update, delete on public.messages to authenticated;
+
+-- 운영 고객 문의 테이블(화면 코드가 쓰는 컬럼)
+create table public.support_inquiries (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null,
+  content text not null,
+  photo_urls text[],
+  created_at timestamptz not null default now()
+);
+alter table public.support_inquiries enable row level security;
+create policy support_inquiries_own on public.support_inquiries for all to authenticated using (user_id = auth.uid()) with check (user_id = auth.uid());
+grant select, insert on public.support_inquiries to authenticated;
+
+-- Supabase Realtime publication (운영에는 있음, messages 는 미등록)
+create publication supabase_realtime;

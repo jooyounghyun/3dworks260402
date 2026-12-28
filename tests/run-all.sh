@@ -30,3 +30,6 @@ node --test tests/browser/profiles-columns.test.mjs
 echo
 echo "### 6) 운영 백업 스크립트 (덤프·건수·사진·복원 검증, 로컬 가짜 서버)"
 bash tests/db/backup_script.sh
+echo
+echo "### 7) REV-005 격리 테스트 환경 패키지 (운영 DB 적용 거부·파일 단위 적용·가짜 데이터·긴급 차단)"
+bash tests/db/rev005_test_env.sh

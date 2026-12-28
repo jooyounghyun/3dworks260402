@@ -43,6 +43,7 @@ async function openPage(urlPath, cfgSource) {
   const page = await context.newPage();
   const dialogs = [];
   page.on('dialog', async (d) => { dialogs.push(d.message()); await d.accept(); });
+  if (process.env.DEBUG_PAGE) page.on('pageerror', (e) => console.log('PAGEERR', e.message));
   await context.route(/^https?:\/\/(?!127\.0\.0\.1)/, (route) => {
     const url = route.request().url();
     if (url.includes('supabase-js')) return route.fulfill({ contentType: 'text/javascript', body: fs.readFileSync(path.join(HERE, 'fake-supabase.js'), 'utf8') });
@@ -627,20 +628,45 @@ test('[내 정산] 서버 계산값만 표시, 보류 사유 표시, 일반 회�
 
 const CHAT_CFG = (extra = '') => `
   const session = ${JSON.stringify(CUSTOMER)};
-  const mk = (i, who) => ({ sender_id: who, sender_role: who === 'cust-1' ? 'customer' : 'company', content: '메시지 ' + i, attachment_path: null, client_msg_id: 'c' + i,
-    created_at: new Date(Date.UTC(2026, 11, 24, 0, i)).toISOString() });
-  const all = Array.from({ length: 60 }, (_, i) => mk(i, i % 2 ? 'comp-1' : 'cust-1'));
+  // 8~12번은 같은 시각(페이지 경계에서 같은 created_at 이 빠지거나 겹치지 않는지 확인)
+  const mk = (i, who, offer) => ({ id: 'm' + String(i).padStart(4, '0'), request_id: '${REQ_A}', offer_id: offer || 'of-1', sender_id: who, sender_role: who === 'cust-1' ? 'customer' : 'company', content: '메시지 ' + i, attachment_path: null, client_msg_id: 'c' + i,
+    created_at: new Date(Date.UTC(2026, 11, 24, 0, (i >= 8 && i <= 12) ? 8 : i)).toISOString() });
+  const all = (window.__chatAll = Array.from({ length: 60 }, (_, i) => mk(i, i % 2 ? 'comp-1' : 'cust-1')));
+  window.__mkMsg = mk;
+  const cmp = (a, b) => a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id);
+  const msgQuery = (q) => {
+    const offerF = q.filters.find((f) => f[0] === 'eq' && f[1] === 'offer_id');
+    let rows = window.__chatAll.filter((m) => !offerF || m.offer_id === offerF[2]);
+    const orf = q.filters.find((f) => f[0] === 'or');
+    if (orf) {
+      const m = /created_at\\.(lt|gt)\\.([^,]+),and\\(created_at\\.eq\\.([^,]+),id\\.(lt|gt)\\.([^)]+)\\)/.exec(orf[1]);
+      const [, op, ts, , , id] = m;
+      rows = rows.filter((r) => op === 'lt' ? (r.created_at < ts || (r.created_at === ts && r.id < id)) : (r.created_at > ts || (r.created_at === ts && r.id > id)));
+    }
+    const ord = q.filters.find((f) => f[0] === 'order');
+    rows = rows.slice().sort(cmp);
+    if (!(ord && ord[2] && ord[2].ascending)) rows.reverse();
+    const lim = q.filters.find((f) => f[0] === 'limit');
+    return { data: lim ? rows.slice(0, lim[1]) : rows, error: null };
+  };
   ${extra}
   return { session, signed: 'data:image/gif;base64,R0lGODlhAQABAAAAACw=', table: (q) => {
     if (q.table === 'profiles' && q.single) return { data: { user_type: 'user' }, error: null };
     if (q.table === 'work_requests' && q.op === 'select' && !q.single)
       return { data: [{ id: '${REQ_A}', request_type: 'demolition', status: 'pending', created_at: '2026-12-24T00:00:00Z', payload: {} }], error: null };
-    if (q.table === 'work_requests' && q.single) return { data: { status: 'pending' }, error: null };
+    if (q.table === 'work_requests' && q.single) return { data: { status: 'pending', user_id: session && session.user.id }, error: null };
     if (q.table === 'offers' && q.op === 'select') return { data: [{ id: 'of-1', price: '850,000원', available_date: '', note: '', status: 'pending', company_id: 'comp-1' }], error: null };
     if (q.table === 'messages' && q.op === 'select') {
-      const lt = q.filters.find((f) => f[0] === 'lt');
-      const rows = all.filter((m) => !lt || m.created_at < lt[2]).sort((a, b) => b.created_at.localeCompare(a.created_at)).slice(0, 50);
-      return { data: rows, error: null };
+      const r = msgQuery(q);
+      if (window.__slowRoom && q.filters.some((f) => f[0] === 'eq' && f[1] === 'offer_id' && f[2] === window.__slowRoom))
+        return new Promise((res) => setTimeout(() => res(r), 600));
+      return r;
+    }
+    if (q.table === 'messages' && q.op === 'insert') {
+      window.__insertFail = (window.__insertFail || 0);
+      if (window.__insertFail > 0) { window.__insertFail--; return { data: null, error: { code: '54000', message: '일시 오류' } }; }
+      if (window.__insertDelay) return new Promise((res) => setTimeout(() => res({ data: null, error: null }), window.__insertDelay));
+      return { data: null, error: null };
     }
   }, rpc: (fn) => fn === 'chat_rooms_state' ? { data: [{ request_id: '${REQ_A}', offer_id: 'of-1', my_role: 'customer', unread: 0, last_message_at: null, other_last_read_at: '2026-12-25T00:00:00Z' }], error: null } : { data: null, error: null } };`;
 
@@ -716,6 +742,141 @@ test('[채팅] 사진은 비공개 저장소의 대화방 경로로 올리고, �
   await page.waitForFunction(() => window.__calls.some((c) => c.fn === 'block_chat_user'));
   assert.deepEqual((await calls(page)).find((c) => c.fn === 'block_chat_user').args, { p_user: 'comp-1' });
   await context.close();
+});
+
+// ---------------- REV-004: 채팅 경합·로그아웃·사진·재연결·딥링크 ----------------
+const waitChatApi = (page) => page.waitForFunction(() => window.__chat && document.getElementById('chatModal'));
+
+test('[REV-004 채팅] 느린 A방 응답 뒤 빠른 B방: A 응답은 버리고 B만 표시, A 구독은 바로 해제', async () => {
+  const { page, context } = await openPage('/', CHAT_CFG(`
+    for (let i = 0; i < 3; i++) window.__chatAll.push(Object.assign(mk(100 + i, 'comp-2', 'of-2'), { content: 'B방 ' + i }));`));
+  await waitChatApi(page);
+  await page.evaluate((req) => { window.__slowRoom = 'of-1'; window.__chat.open(req, 'of-1', 'customer'); setTimeout(() => window.__chat.open(req, 'of-2', 'customer'), 50); }, REQ_A);
+  await page.waitForFunction(() => document.getElementById('chatMessages').innerText.includes('B방 2'));
+  await new Promise((r) => setTimeout(r, 900));   // A 방의 느린 응답이 도착한 뒤에도
+  const text = await page.locator('#chatMessages').innerText();
+  assert.ok(!text.includes('메시지 '), 'A방 메시지가 B방 화면에 섞이지 않음');
+  assert.equal((await page.evaluate(() => window.__chat.state())).msgs, 3);
+  const all = await calls(page);
+  const subs = all.filter((c) => c.kind === 'subscribe');
+  assert.ok(subs[subs.length - 1].name.includes('-of-2-'), '마지막 구독은 B방');
+  assert.ok(all.some((c) => c.kind === 'removeChannel' && c.name.includes('-of-1-')), 'A방 구독 해제');
+  await page.evaluate(() => { const a = window.__rtChannels.find((c) => c.name.includes('-of-1-')); a.handlers.forEach((h) => h.cb({ new: { id: 'late', offer_id: 'of-1', content: 'A방 늦은 실시간', created_at: '2026-12-30T00:00:00Z' } })); });
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(!(await page.locator('#chatMessages').innerText()).includes('A방 늦은 실시간'), 'A방 채널로 늦게 온 실시간 메시지 무시');
+  await context.close();
+});
+
+test('[REV-004 채팅] 로그아웃하면 대화 내용·구독·사진 주소 캐시가 비워진다', async () => {
+  const { page, context } = await openPage('/', CHAT_CFG(`
+    window.__chatAll[59].attachment_path = '${REQ_A}/of-1/p.jpg';`));
+  await openOfferChat(page);
+  await page.waitForFunction(() => window.__chat.state().photos > 0);
+  await page.evaluate(() => { document.getElementById('chatModal').classList.add('hidden'); });
+  await page.click('#logoutBtn');
+  await page.waitForFunction(() => window.__calls.some((c) => c.kind === 'signOut'));
+  await new Promise((r) => setTimeout(r, 150));
+  assert.deepEqual(await page.evaluate(() => window.__chat.state()), { open: false, msgs: 0, photos: 0, sending: false });
+  assert.equal(await page.locator('#chatMessages').innerHTML(), '');
+  assert.ok((await calls(page)).some((c) => c.kind === 'removeChannel'), '구독 해제');
+  await context.close();
+});
+
+test('[REV-004 채팅] 사진 올리는 중에 방을 바꿔도 원래 방으로 보내고, 사진 주소는 짧은 유효시간으로 발급', async () => {
+  const { page, context } = await openPage('/', CHAT_CFG(`
+    window.__chatAll[59].attachment_path = '${REQ_A}/of-1/p.jpg';`));
+  await openOfferChat(page);
+  await page.waitForFunction(() => window.__calls.some((c) => c.kind === 'sign'));
+  const sign = (await calls(page)).find((c) => c.kind === 'sign');
+  assert.equal(sign.ttl, 300, '임시 주소 5분');
+  await page.evaluate(() => { window.__fakeConfig.uploadDelay = 400; });
+  await page.setInputFiles('#chatPhotoInput', { name: 'a.png', mimeType: 'image/png', buffer: Buffer.from([137, 80, 78, 71]) });
+  await page.waitForFunction(() => window.__calls.some((c) => c.kind === 'upload'));
+  await page.evaluate((req) => window.__chat.open(req, 'of-2', 'customer'), REQ_A);
+  await page.waitForFunction(() => window.__calls.some((c) => c.table === 'messages' && c.op === 'insert'));
+  const ins = (await calls(page)).find((c) => c.table === 'messages' && c.op === 'insert');
+  assert.equal(ins.payload.offer_id, 'of-1', '올리기 시작한 방(of-1)으로 전송');
+  assert.match(ins.payload.attachment_path, new RegExp('^' + REQ_A + '/of-1/'));
+  await context.close();
+});
+
+test('[REV-004 채팅] 사진 메시지 저장 실패 → 올린 파일 삭제(고아 파일 방지)', async () => {
+  const { page, context } = await openPage('/', CHAT_CFG());
+  await openOfferChat(page);
+  await page.evaluate(() => { window.__insertFail = 1; });
+  await page.setInputFiles('#chatPhotoInput', { name: 'a.png', mimeType: 'image/png', buffer: Buffer.from([137, 80, 78, 71]) });
+  await page.waitForFunction(() => window.__calls.some((c) => c.kind === 'remove'));
+  const all = await calls(page);
+  assert.deepEqual(all.find((c) => c.kind === 'remove').paths, [all.find((c) => c.kind === 'upload').path]);
+  await context.close();
+});
+
+test('[REV-004 채팅] 전송 실패 후 재시도는 같은 client_msg_id, 두 번 눌러도 한 번만 전송', async () => {
+  const { page, dialogs, context } = await openPage('/', CHAT_CFG());
+  await openOfferChat(page);
+  await page.evaluate(() => { window.__insertFail = 1; });
+  await page.fill('#chatInput', '견적 문의드려요');
+  await page.click('#sendChatBtn');
+  await page.waitForFunction(() => window.__calls.filter((c) => c.op === 'insert').length === 1);
+  await new Promise((r) => setTimeout(r, 150));
+  assert.ok(dialogs.some((d) => d.includes('전송에 실패')), dialogs.join(' | '));
+  await page.click('#sendChatBtn');
+  await page.waitForFunction(() => window.__calls.filter((c) => c.op === 'insert').length === 2);
+  const ins = (await calls(page)).filter((c) => c.op === 'insert');
+  assert.equal(ins[0].payload.client_msg_id, ins[1].payload.client_msg_id, '재시도는 같은 id(서버 중복 저장 방지)');
+  await page.evaluate(() => { window.__insertDelay = 300; });
+  await page.fill('#chatInput', '두 번 누르기');
+  await page.evaluate(() => { document.getElementById('sendChatBtn').click(); document.getElementById('sendChatBtn').click(); });
+  await new Promise((r) => setTimeout(r, 700));
+  assert.equal((await calls(page)).filter((c) => c.op === 'insert' && c.payload.content === '두 번 누르기').length, 1);
+  await context.close();
+});
+
+test('[REV-004 채팅] 끊긴 동안 50개가 넘게 와도 다시 연결되면 모두 따라잡음(같은 시각 경계 포함)', async () => {
+  const { page, context } = await openPage('/', CHAT_CFG());
+  await openOfferChat(page);
+  assert.equal(await page.locator('.chat-msg').count(), 50);
+  await page.evaluate(() => { for (let i = 0; i < 70; i++) window.__chatAll.push(Object.assign(window.__mkMsg(200 + i, 'comp-1'), { created_at: new Date(Date.UTC(2026, 11, 25, 0, Math.floor(i / 3))).toISOString() })); });
+  await page.evaluate(() => window.__rtStatus('CHANNEL_ERROR'));
+  await page.waitForFunction(() => document.querySelectorAll('.chat-msg').length === 120, null, { timeout: 8000 });
+  const texts = await page.evaluate(() => [...document.querySelectorAll('.chat-msg')].map((e) => e.innerText.split('\n')[0]));
+  assert.equal(new Set(texts).size, 120, '중복 없이 120개');
+  await context.close();
+});
+
+const OF_U = 'bbbbbbbb-1111-2222-3333-555555555555';   // 실제 견적 id 는 UUID (딥링크는 UUID 만 허용)
+test('[REV-004 딥링크] 로그인 전 채팅 알림 링크 → 로그인 후 그 대화방이 바로 열림', async () => {
+  const cfg = CHAT_CFG().replaceAll('of-1', OF_U).replace('const session = ' + JSON.stringify(CUSTOMER) + ';', 'const session = sessionStorage.getItem("fakeLoggedIn") ? ' + JSON.stringify(CUSTOMER) + ' : null;');
+  assert.ok(cfg.includes('sessionStorage.getItem("fakeLoggedIn")'));
+  const { page, dialogs, context } = await openPage('/#chat=' + REQ_A + ':' + OF_U, cfg);
+  await page.waitForFunction(() => sessionStorage.getItem('pendingDeepLink'));
+  await new Promise((r) => setTimeout(r, 100));
+  assert.ok(dialogs.some((d) => d.includes('로그인하면')), dialogs.join(' | '));
+  assert.equal(await page.evaluate(() => location.hash), '', '주소창에서 링크 제거');
+  await page.evaluate(() => sessionStorage.setItem('fakeLoggedIn', '1'));
+  await page.reload();
+  await page.waitForSelector('#chatModal:not(.hidden) .chat-msg');
+  assert.equal(await page.evaluate(() => sessionStorage.getItem('pendingDeepLink')), null, '열고 나면 기억한 링크 삭제');
+  assert.ok((await calls(page)).some((c) => c.kind === 'subscribe' && c.name.includes('-' + OF_U + '-')));
+  await context.close();
+});
+
+test('[REV-004 딥링크] 다른 계정으로 로그인한 상태면 대화방을 열지 않음', async () => {
+  const cfg = CHAT_CFG().replaceAll('of-1', OF_U).replace("user_id: session && session.user.id", "user_id: 'someone-else'")
+    .replace("if (q.table === 'offers' && q.op === 'select')", "if (q.table === 'offers' && q.single) return { data: null, error: null };\n    if (q.table === 'offers' && q.op === 'select')");
+  const { page, dialogs, context } = await openPage('/#chat=' + REQ_A + ':' + OF_U, cfg);
+  await page.waitForFunction(() => window.__calls.some((c) => c.table === 'offers'));
+  await new Promise((r) => setTimeout(r, 200));
+  assert.ok(dialogs.some((d) => d.includes('이 대화를 열 수 있는 계정이 아닙니다')), dialogs.join(' | '));
+  assert.ok(!(await calls(page)).some((c) => c.kind === 'subscribe'));
+  await context.close();
+});
+
+test('[REV-004 알림] 새 요청·문의 등록 때 브라우저가 알림 함수를 직접 부르지 않는다(서버 트리거 단일 경로)', async () => {
+  const src = (await import('node:fs')).readFileSync(new URL('../../main.js', import.meta.url), 'utf8');
+  assert.ok(!src.includes("invoke('notify-new-request'"), 'notify-new-request 호출 없음');
+  assert.ok(!src.includes("invoke('notify-new-inquiry'"), 'notify-new-inquiry 호출 없음');
+  assert.ok(src.includes("rpc('set_push_enabled'"), '푸시 동의는 서버에 따로 저장');
 });
 
 test('[채팅] 서버에 새 기능이 없으면 예전 방식으로 조회하고 사진·차단 버튼을 숨긴다', async () => {

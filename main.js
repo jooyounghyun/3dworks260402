@@ -1,11 +1,5 @@
-// 새 문의가 접수되면 관리자에게 푸시 알림 (실패해도 문의 접수 자체엔 영향 없음)
-function notifyAdminNewInquiry(kind) {
-  try {
-    window.supabaseClient.functions.invoke('notify-new-inquiry', { body: { kind } })
-      .then(({ error }) => { if (error) console.error('문의 알림 발송 실패:', error); })
-      .catch(err => console.error('문의 알림 발송 실패:', err));
-  } catch (e) { console.error(e); }
-}
+// 새 문의 관리자 알림은 서버 트리거(trg_notify_inquiry)가 만든다(REV-004). 브라우저는 알림 함수를 직접 부르지 않는다.
+function notifyAdminNewInquiry(_kind) { /* 서버 경로로 대체 */ }
 
 // 소셜 로그인(카카오/네이버)으로 받은 이름을 여러 위치에서 찾아 돌려줌
 function getSocialName(user) {
@@ -180,6 +174,7 @@ document.addEventListener('DOMContentLoaded', () => {
         logoutBtn.onclick = async (e) => {
           e.preventDefault();
           await supabaseClient.auth.signOut();
+          clearUserScopedUI();
           refreshAuthUI();
         };
       }
@@ -208,7 +203,16 @@ document.addEventListener('DOMContentLoaded', () => {
         <a href="#" id="signupBtn" class="signup">회원가입</a>
       `;
       bindAuthOpenButtons();
+      handleDeepLink();   // 로그인 전이면 링크를 기억해 두고 로그인 후 열기
     }
+  }
+
+  // 로그아웃·계정 변경 때 이전 계정의 채팅·알림·사진 주소가 화면과 메모리에 남지 않게 비움
+  function clearUserScopedUI() {
+    if (window.__resetChatForAuth) window.__resetChatForAuth(null);
+    ['myPageInboxList', 'chatMessages', 'myPageSettleList'].forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = ''; });
+    ['headerUnreadBadge', 'myPageInboxBadge'].forEach(id => { const el = document.getElementById(id); if (el) { el.textContent = ''; el.style.display = 'none'; } });
+    document.querySelectorAll('.chat-unread').forEach(el => el.remove());
   }
 
   function bindAuthOpenButtons() {
@@ -325,9 +329,8 @@ document.addEventListener('DOMContentLoaded', () => {
       modal.querySelectorAll('.type-btn.selected').forEach(b => b.classList.remove('selected'));
       if (requestType === 'manpower' && window.resetManpowerForm) window.resetManpowerForm();
 
-      // 관련 업체/작업자한테 새 의뢰 알림 (실패해도 요청 접수 자체엔 영향 없도록 별도 처리)
-      supabaseClient.functions.invoke('notify-new-request', { body: { requestType } })
-        .catch(err => console.error('알림 발송 실패:', err));
+      // 새 의뢰 알림은 서버 트리거(trg_notify_new_request)가 대상·문구를 정해 알림함·푸시 대기열에 넣는다(REV-004).
+      // 예전 notify-new-request 함수 호출은 제거(인증·실제 의뢰 확인이 없던 경로).
     } catch (err) {
       console.error(err);
       alert('요청 접수 중 문제가 발생했습니다: ' + (err.message || err));
@@ -2087,110 +2090,210 @@ document.addEventListener('DOMContentLoaded', () => {
       if (error) { alert('탈퇴 신청 중 문제가 발생했습니다: ' + error.message); return; }
       alert('탈퇴 신청이 접수되었습니다. 처리 완료까지 로그아웃됩니다.');
       await supabaseClient.auth.signOut();
+      clearUserScopedUI();
       closeAllModals();
       refreshAuthUI();
     };
   }
 
+  // ===== 채팅 (REV-004) =====
+  // 방 전환·로그아웃 경합 방지: 채팅방을 열 때마다 새 "문맥(ctx)"을 만들고, 비동기 응답은
+  // 자기 문맥이 아직 현재 문맥일 때만 화면·상태에 반영한다(늦게 온 이전 방 응답은 버림).
   let currentChatRequestId = null;
   let currentChatOfferId = null;
   let currentChatSenderRole = 'customer';
-  // 채팅 상태: 메시지 목록(중복 제거), 이전 메시지 페이지, 실시간 구독, 재연결
   const CHAT_PAGE = 50;
+  const CHAT_URL_TTL = 300;          // 사진 임시 주소 유효 시간(초)
+  const CHAT_URL_REFRESH = 240;      // 이 시간이 지나면 새로 발급
+  let chatCtx = null;                // { gen, req, offer, role, uid }
+  let chatGen = 0;
   let chatMsgs = [];
   let chatHasOlder = false;
   let chatMyId = null;
   let chatChannel = null;
   let chatRetryTimer = null;
+  let chatReadTimer = null;
   let chatRetryCount = 0;
   let chatFeatures = true;   // 서버에 새 열·함수가 있으면 true (없으면 예전 방식)
   let chatOtherReadAt = null;
-  const chatPhotoUrls = {};
+  let chatSending = false;
+  let chatPendingText = null;        // 실패한 전송을 다시 보낼 때 같은 client_msg_id 사용
+  let chatPhotoCache = { uid: null, urls: {} };   // 계정별 사진 임시 주소 캐시 { path: { url, at } }
+
+  function chatIsLive(ctx) { return !!ctx && ctx === chatCtx; }
+
+  // 채팅 상태·화면·구독·사진 주소를 모두 비움 (방 전환, 로그아웃, 계정 변경)
+  function resetChatState() {
+    chatGen++;
+    chatCtx = null;
+    unsubscribeChat();
+    if (chatReadTimer) { clearInterval(chatReadTimer); chatReadTimer = null; }
+    currentChatRequestId = null;
+    currentChatOfferId = null;
+    chatMsgs = [];
+    chatHasOlder = false;
+    chatMyId = null;
+    chatOtherReadAt = null;
+    chatRetryCount = 0;
+    chatSending = false;
+    chatPendingText = null;
+    const box = document.getElementById('chatMessages');
+    if (box) box.innerHTML = '';
+    const input = document.getElementById('chatInput');
+    if (input) input.value = '';
+  }
+  function clearChatPhotoCache(uid) { chatPhotoCache = { uid: uid || null, urls: {} }; }
+  window.__resetChatForAuth = function (uid) {
+    if (chatCtx && chatCtx.uid !== uid) {
+      resetChatState();
+      if (chatModal) chatModal.classList.add('hidden');
+    }
+    if (chatPhotoCache.uid !== (uid || null)) clearChatPhotoCache(uid);
+  };
+  if (supabaseClient.auth && typeof supabaseClient.auth.onAuthStateChange === 'function') {
+    supabaseClient.auth.onAuthStateChange((event, session) => {
+      window.__resetChatForAuth(session && session.user ? session.user.id : null);
+    });
+  }
 
   // requestId: 대화 대상 요청, offerId: null이면 고객↔사장님 대화, 있으면 고객↔업체 대화
   // senderRole: 지금 채팅창을 여는 '나'의 역할 ('customer' 또는 'company') — 표시용. 실제 역할은 서버가 정함.
   async function openChatModal(requestId, offerId, senderRole, title) {
-    currentChatRequestId = requestId;
-    currentChatOfferId = offerId || null;
-    currentChatSenderRole = senderRole || 'customer';
-    chatMsgs = [];
-    chatHasOlder = false;
-    chatOtherReadAt = null;
+    resetChatState();                       // 이전 방 구독을 바로 닫고 이전 응답은 무효
+    const ctx = { gen: chatGen, req: requestId, offer: offerId || null, role: senderRole || 'customer', uid: null };
+    chatCtx = ctx;
+    currentChatRequestId = ctx.req;
+    currentChatOfferId = ctx.offer;
+    currentChatSenderRole = ctx.role;
     const titleEl = document.getElementById('chatModalTitle');
     if (titleEl) titleEl.innerText = title || (offerId ? '업체와 채팅' : '문의 채팅');
     closeAllModals();
     chatModal.classList.remove('hidden');
     const { data: { session } } = await supabaseClient.auth.getSession();
-    chatMyId = session ? session.user.id : null;
-    await loadChatMessages();
-    subscribeChat();
+    if (!chatIsLive(ctx)) return;
+    ctx.uid = session ? session.user.id : null;
+    chatMyId = ctx.uid;
+    if (chatPhotoCache.uid !== ctx.uid) clearChatPhotoCache(ctx.uid);
+    // 구독을 먼저 열고(SUBSCRIBED 때 따라잡기) 첫 페이지를 불러와 그 사이 메시지를 놓치지 않음
+    subscribeChat(ctx);
+    await loadChatMessages(ctx);
+    if (chatIsLive(ctx)) chatReadTimer = setInterval(() => { if (chatIsLive(ctx) && document.visibilityState === 'visible') refreshChatReadState(ctx).then(() => chatIsLive(ctx) && renderChatMessages(false)); }, 30000);
   }
 
-  function chatMsgKey(m) { return m.client_msg_id || (m.sender_id || m.sender_role) + '|' + m.created_at; }
+  function chatMsgKey(m) { return m.id || m.client_msg_id || (m.sender_id || m.sender_role) + '|' + m.created_at; }
+  function chatCmp(a, b) {
+    const c = String(a.created_at).localeCompare(String(b.created_at));
+    return c !== 0 ? c : String(a.id || '').localeCompare(String(b.id || ''));
+  }
   function mergeChatMsgs(list) {
-    const seen = new Map(chatMsgs.map(m => [chatMsgKey(m), m]));
-    (list || []).forEach(m => seen.set(chatMsgKey(m), m));
-    chatMsgs = Array.from(seen.values()).sort((a, b) => String(a.created_at).localeCompare(String(b.created_at)));
+    const seen = new Map();
+    chatMsgs.forEach(m => seen.set(chatMsgKey(m), m));
+    (list || []).forEach(m => {
+      // 내가 보낸 메시지가 실시간·조회로 두 번 와도 client_msg_id 로 하나만
+      const dup = m.client_msg_id && chatMsgs.find(x => x.client_msg_id === m.client_msg_id && x.sender_id === m.sender_id);
+      if (dup) seen.delete(chatMsgKey(dup));
+      seen.set(chatMsgKey(m), m);
+    });
+    chatMsgs = Array.from(seen.values()).sort(chatCmp);
   }
-  function chatQuery(cols) {
-    let q = supabaseClient.from('messages').select(cols).eq('request_id', currentChatRequestId);
-    return currentChatOfferId ? q.eq('offer_id', currentChatOfferId) : q.is('offer_id', null);
+  function chatQuery(ctx, cols) {
+    let q = supabaseClient.from('messages').select(cols).eq('request_id', ctx.req);
+    return ctx.offer ? q.eq('offer_id', ctx.offer) : q.is('offer_id', null);
   }
-  // before: 이 시각 이전 메시지(이전 페이지). 없으면 최근 메시지.
-  async function fetchChatPage(before) {
-    let q = chatQuery('sender_id, sender_role, content, attachment_path, client_msg_id, created_at');
-    if (before) q = q.lt('created_at', before);
-    let { data, error } = await q.order('created_at', { ascending: false }).limit(CHAT_PAGE);
+  const CHAT_COLS = 'id, sender_id, sender_role, content, attachment_path, client_msg_id, created_at';
+  // 이전 페이지: (created_at, id) 가 cursor 보다 앞선 메시지. 같은 시각 메시지도 빠지거나 겹치지 않음
+  async function fetchChatPage(ctx, cursor) {
+    let q = chatQuery(ctx, CHAT_COLS);
+    if (cursor) q = q.or(`created_at.lt.${cursor.created_at},and(created_at.eq.${cursor.created_at},id.lt.${cursor.id})`);
+    let { data, error } = await q.order('created_at', { ascending: false }).order('id', { ascending: false }).limit(CHAT_PAGE);
     if (error) { // 서버에 새 열이 없음 → 예전 방식(전체 조회)
+      if (!chatIsLive(ctx)) return null;
       chatFeatures = false;
-      ({ data } = await chatQuery('sender_role, content, created_at').order('created_at', { ascending: true }));
+      ({ data } = await chatQuery(ctx, 'sender_role, content, created_at').order('created_at', { ascending: true }));
       return { rows: data || [], older: false };
     }
     chatFeatures = true;
     return { rows: (data || []).slice().reverse(), older: (data || []).length === CHAT_PAGE };
   }
+  // 따라잡기: 마지막으로 받은 메시지 이후를 페이지 단위로 끝까지 (끊긴 동안 50개가 넘게 와도 빠짐없이)
+  async function catchUpChat(ctx) {
+    if (!chatFeatures) return loadChatMessages(ctx);
+    for (let i = 0; i < 20; i++) {
+      if (!chatIsLive(ctx)) return;
+      const last = chatMsgs.filter(m => m.id).slice(-1)[0];
+      if (!last) return loadChatMessages(ctx);
+      const { data, error } = await chatQuery(ctx, CHAT_COLS)
+        .or(`created_at.gt.${last.created_at},and(created_at.eq.${last.created_at},id.gt.${last.id})`)
+        .order('created_at', { ascending: true }).order('id', { ascending: true }).limit(CHAT_PAGE);
+      if (!chatIsLive(ctx) || error) return;
+      mergeChatMsgs(data || []);
+      if (!data || data.length < CHAT_PAGE) break;
+    }
+    if (!chatIsLive(ctx)) return;
+    await markChatReadAndState(ctx);
+    if (chatIsLive(ctx)) renderChatMessages(true);
+  }
 
-  async function loadChatMessages() {
-    if (!currentChatRequestId) return;
-    const { rows, older } = await fetchChatPage(null);
-    mergeChatMsgs(rows);
-    if (!chatMsgs.length || rows.length) chatHasOlder = chatHasOlder || older;
-    await markChatReadAndState();
-    renderChatMessages(true);
+  async function loadChatMessages(ctx) {
+    ctx = ctx || chatCtx;
+    if (!chatIsLive(ctx)) return;
+    const page = await fetchChatPage(ctx, null);
+    if (!page || !chatIsLive(ctx)) return;   // 늦게 온 다른 방 응답은 버림
+    const first = chatMsgs.length === 0;
+    mergeChatMsgs(page.rows);
+    if (first) chatHasOlder = page.older;
+    await markChatReadAndState(ctx);
+    if (chatIsLive(ctx)) renderChatMessages(true);
   }
   async function loadOlderChat() {
-    if (!chatMsgs.length) return;
+    const ctx = chatCtx;
+    const oldest = chatMsgs.find(m => m.id);
+    if (!chatIsLive(ctx) || !oldest) return;
     const box = document.getElementById('chatMessages');
     const prevHeight = box ? box.scrollHeight : 0;
-    const { rows, older } = await fetchChatPage(chatMsgs[0].created_at);
-    mergeChatMsgs(rows);
-    chatHasOlder = older;
+    const page = await fetchChatPage(ctx, { created_at: oldest.created_at, id: oldest.id });
+    if (!page || !chatIsLive(ctx)) return;
+    mergeChatMsgs(page.rows);
+    chatHasOlder = page.older;
     renderChatMessages(false);
     if (box) box.scrollTop = box.scrollHeight - prevHeight;
   }
-  // 읽음 처리 + 상대방이 마지막으로 읽은 시각(내 메시지의 "읽음" 표시용)
-  async function markChatReadAndState() {
-    if (!chatFeatures) return;
-    try { await supabaseClient.rpc('mark_chat_read', { p_request: currentChatRequestId, p_offer: currentChatOfferId }); } catch (e) { /* 무시 */ }
+  // 상대방이 마지막으로 읽은 시각(내 메시지의 "읽음" 표시용)
+  async function refreshChatReadState(ctx) {
+    if (!chatFeatures || !chatIsLive(ctx)) return;
     try {
       const { data } = await supabaseClient.rpc('chat_rooms_state');
-      const room = (data || []).find(r => r.request_id === currentChatRequestId && (r.offer_id || null) === currentChatOfferId);
+      if (!chatIsLive(ctx)) return;
+      const room = (data || []).find(r => r.request_id === ctx.req && (r.offer_id || null) === ctx.offer);
       chatOtherReadAt = room ? room.other_last_read_at : null;
     } catch (e) { /* 무시 */ }
+  }
+  async function markChatReadAndState(ctx) {
+    ctx = ctx || chatCtx;
+    if (!chatFeatures || !chatIsLive(ctx)) return;
+    try { await supabaseClient.rpc('mark_chat_read', { p_request: ctx.req, p_offer: ctx.offer }); } catch (e) { /* 무시 */ }
+    await refreshChatReadState(ctx);
     refreshUnreadBadges();
   }
 
-  async function chatPhotoUrl(path) {
-    if (chatPhotoUrls[path]) return chatPhotoUrls[path];
-    const { data } = await supabaseClient.storage.from('chat-attachments').createSignedUrls([path], 3600);
+  // 사진 임시 주소: 계정별 캐시, 짧은 유효 시간, 만료·오류 때 다시 발급
+  async function chatPhotoUrl(path, force) {
+    const uid = chatMyId;
+    if (chatPhotoCache.uid !== uid) clearChatPhotoCache(uid);
+    const hit = chatPhotoCache.urls[path];
+    if (!force && hit && Date.now() - hit.at < CHAT_URL_REFRESH * 1000) return hit.url;
+    const { data } = await supabaseClient.storage.from('chat-attachments').createSignedUrls([path], CHAT_URL_TTL);
     const url = data && data[0] && data[0].signedUrl;
-    if (url) chatPhotoUrls[path] = url;
-    return url;
+    if (chatPhotoCache.uid !== uid) return null;   // 그 사이 계정이 바뀜
+    if (url) chatPhotoCache.urls[path] = { url, at: Date.now() };
+    else delete chatPhotoCache.urls[path];
+    return url || null;
   }
 
   function renderChatMessages(toBottom) {
     const box = document.getElementById('chatMessages');
-    if (!box) return;
+    if (!box || !chatCtx) return;
+    const ctx = chatCtx;
     box.innerHTML = '';
     if (chatHasOlder) {
       const more = document.createElement('button');
@@ -2217,7 +2320,12 @@ document.addEventListener('DOMContentLoaded', () => {
         img.alt = '첨부 사진';
         img.className = 'chat-photo';
         img.style.cssText = 'display:block; max-width:200px; max-height:200px; border-radius:8px; margin-top:4px; cursor:zoom-in; background:#eee;';
-        chatPhotoUrl(m.attachment_path).then(u => { if (u) { img.src = u; img.onclick = () => window.openLightbox(u); } });
+        let retried = false;
+        const show = (force) => chatPhotoUrl(m.attachment_path, force).then(u => {
+          if (u && chatIsLive(ctx)) { img.src = u; img.onclick = () => window.openLightbox(u); }
+        });
+        img.onerror = () => { if (!retried) { retried = true; show(true); } };   // 만료된 주소 → 한 번 다시 발급
+        show(false);
         bubble.appendChild(img);
       }
       wrap.appendChild(bubble);
@@ -2253,11 +2361,13 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   async function reportChatMessage(m) {
+    const ctx = chatCtx;
+    if (!ctx) return;
     const reason = window.prompt('신고 사유를 입력해주세요 (욕설, 사기 의심, 개인정보 요구 등)', '');
     if (reason === null) return;
     if (reason.trim().length < 2) { alert('신고 사유를 입력해주세요.'); return; }
     const { error } = await supabaseClient.rpc('report_chat', {
-      p_request: currentChatRequestId, p_offer: currentChatOfferId, p_reported: m.sender_id, p_message_created_at: m.created_at, p_reason: reason.trim()
+      p_request: ctx.req, p_offer: ctx.offer, p_reported: m.sender_id, p_message_created_at: m.created_at, p_reason: reason.trim()
     });
     if (error) { alert('신고 접수에 실패했습니다: ' + error.message); return; }
     alert('신고가 접수되었습니다. 관리자가 확인합니다.');
@@ -2272,40 +2382,42 @@ document.addEventListener('DOMContentLoaded', () => {
     alert('차단했습니다.');
   }
 
-  // 실시간 수신 (끊기면 점점 긴 간격으로 다시 연결하고, 놓친 메시지는 다시 불러옴)
+  // 실시간 수신 (끊기면 점점 긴 간격으로 다시 연결하고, 연결될 때마다 놓친 메시지를 따라잡음)
   function unsubscribeChat() {
     if (chatRetryTimer) { clearTimeout(chatRetryTimer); chatRetryTimer = null; }
     if (chatChannel) { try { supabaseClient.removeChannel(chatChannel); } catch (e) { /* 무시 */ } chatChannel = null; }
   }
-  function subscribeChat() {
+  function subscribeChat(ctx) {
+    ctx = ctx || chatCtx;
     unsubscribeChat();
-    if (!currentChatRequestId || typeof supabaseClient.channel !== 'function') return;
-    const req = currentChatRequestId, offer = currentChatOfferId;
-    chatChannel = supabaseClient.channel('chat-' + req + '-' + (offer || 'admin'))
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: 'request_id=eq.' + req }, (payload) => {
+    if (!chatIsLive(ctx) || typeof supabaseClient.channel !== 'function') return;
+    const ch = supabaseClient.channel('chat-' + ctx.req + '-' + (ctx.offer || 'admin') + '-' + ctx.gen)
+      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'messages', filter: 'request_id=eq.' + ctx.req }, (payload) => {
         const m = payload && payload.new;
-        if (!m || req !== currentChatRequestId || (m.offer_id || null) !== currentChatOfferId) return;
+        if (!m || !chatIsLive(ctx) || ch !== chatChannel || (m.offer_id || null) !== ctx.offer) return;
         mergeChatMsgs([m]);
         renderChatMessages(true);
-        if (!chatModal.classList.contains('hidden')) markChatReadAndState().then(() => renderChatMessages(false));
-      })
-      .subscribe((status) => {
-        if (status === 'SUBSCRIBED') {
-          if (chatRetryCount > 0) loadChatMessages(); // 끊겼던 동안 온 메시지
-          chatRetryCount = 0;
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
-          if (chatModal.classList.contains('hidden') || req !== currentChatRequestId) return;
-          const delay = Math.min(30000, 1000 * Math.pow(2, chatRetryCount++));
-          chatRetryTimer = setTimeout(() => { if (req === currentChatRequestId) subscribeChat(); }, delay);
-        }
+        if (!chatModal.classList.contains('hidden')) markChatReadAndState(ctx).then(() => chatIsLive(ctx) && renderChatMessages(false));
       });
+    chatChannel = ch;
+    ch.subscribe((status) => {
+      if (!chatIsLive(ctx) || ch !== chatChannel) return;
+      if (status === 'SUBSCRIBED') {
+        chatRetryCount = 0;
+        if (chatMsgs.length) catchUpChat(ctx);  // 첫 조회와 구독 사이 / 끊긴 동안 온 메시지
+      } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+        if (chatModal.classList.contains('hidden')) return;
+        const delay = Math.min(30000, 1000 * Math.pow(2, chatRetryCount++));
+        chatRetryTimer = setTimeout(() => { if (chatIsLive(ctx)) subscribeChat(ctx); }, delay);
+      }
+    });
   }
-  // 앱으로 돌아왔을 때(모바일) 놓친 메시지 다시 불러오기
+  // 앱으로 돌아왔을 때(모바일) 놓친 메시지 따라잡기
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && chatModal && !chatModal.classList.contains('hidden') && currentChatRequestId) loadChatMessages();
+    if (document.visibilityState === 'visible' && chatModal && !chatModal.classList.contains('hidden') && chatCtx) catchUpChat(chatCtx);
   });
   if (chatModal) {
-    new MutationObserver(() => { if (chatModal.classList.contains('hidden')) unsubscribeChat(); })
+    new MutationObserver(() => { if (chatModal.classList.contains('hidden') && chatCtx) resetChatState(); })
       .observe(chatModal, { attributes: true, attributeFilter: ['class'] });
   }
 
@@ -2313,16 +2425,17 @@ document.addEventListener('DOMContentLoaded', () => {
     return (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : String(Date.now()) + Math.random().toString(16).slice(2);
   }
   // 보낸 사람·역할은 서버가 다시 정함. client_msg_id 로 재전송 시 중복 저장 방지.
-  async function insertChatRow(extra) {
+  // ctx: 보낼 때 고정한 방(전송 중 방을 바꿔도 원래 방으로 감)
+  async function insertChatRow(ctx, extra, clientMsgId) {
     const row = Object.assign({
-      request_id: currentChatRequestId,
-      offer_id: currentChatOfferId,
-      sender_id: chatMyId,
-      sender_role: currentChatSenderRole,
-      client_msg_id: newClientMsgId()
+      request_id: ctx.req,
+      offer_id: ctx.offer,
+      sender_id: ctx.uid,
+      sender_role: ctx.role,
+      client_msg_id: clientMsgId || newClientMsgId()
     }, extra);
     let { error } = await supabaseClient.from('messages').insert(row);
-    if (error && error.code === '23505') error = null; // 같은 메시지가 이미 저장됨
+    if (error && error.code === '23505') error = null; // 같은 메시지가 이미 저장됨(재전송)
     if (error && error.code === 'PGRST204') { // 서버에 새 열이 아직 없음 → 예전 방식
       delete row.client_msg_id;
       ({ error } = await supabaseClient.from('messages').insert(row));
@@ -2330,32 +2443,64 @@ document.addEventListener('DOMContentLoaded', () => {
     return { error, row };
   }
 
+  function setChatSending(on) {
+    chatSending = on;
+    ['sendChatBtn', 'chatAttachBtn'].forEach(id => { const b = document.getElementById(id); if (b) b.disabled = on; });
+  }
+
   async function sendChatMessage() {
+    const ctx = chatCtx;
     const input = document.getElementById('chatInput');
-    if (!input) return;
+    if (!input || !chatIsLive(ctx) || !ctx.uid || chatSending) return;   // 두 번 눌러도 한 번만
     const text = input.value.trim();
-    if (!text || !currentChatRequestId) return;
-    if (!chatMyId) return;
-    const { error } = await insertChatRow({ content: text });
-    if (error) { alert('메시지 전송에 실패했습니다: ' + error.message); return; }
+    if (!text) return;
+    // 같은 내용을 다시 보내는 것(실패 후 재시도)이면 같은 client_msg_id → 서버에 두 번 저장되지 않음
+    const id = (chatPendingText && chatPendingText.text === text && chatPendingText.room === ctx.req + '|' + ctx.offer)
+      ? chatPendingText.id : newClientMsgId();
+    chatPendingText = { text, id, room: ctx.req + '|' + ctx.offer };
+    setChatSending(true);
+    let res;
+    try { res = await insertChatRow(ctx, { content: text }, id); } finally { if (chatIsLive(ctx)) setChatSending(false); }
+    if (!chatIsLive(ctx)) return;
+    if (res.error) { alert('메시지 전송에 실패했습니다: ' + res.error.message + '\n다시 누르면 같은 메시지로 다시 보냅니다.'); return; }
+    chatPendingText = null;
     input.value = '';
-    loadChatMessages();
+    catchUpChat(ctx);
   }
 
   // 사진 첨부: 비공개 저장소(chat-attachments)에 올리고, 대화 참여자만 임시 주소로 볼 수 있음
+  // 올리기 시작한 방(ctx)에 보내고, 메시지 저장이 실패하면 올린 파일을 지움(고아 파일 방지)
   const CHAT_PHOTO_TYPES = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' };
   async function sendChatPhoto(file) {
-    if (!file || !currentChatRequestId || !chatMyId) return;
+    const ctx = chatCtx;
+    if (!file || !chatIsLive(ctx) || !ctx.uid || chatSending) return;
     const ext = CHAT_PHOTO_TYPES[file.type];
     if (!ext) { alert('사진은 JPG, PNG, WEBP만 보낼 수 있어요.'); return; }
     if (file.size > 5 * 1024 * 1024) { alert('사진은 5MB 이하만 보낼 수 있어요.'); return; }
-    const path = currentChatRequestId + '/' + (currentChatOfferId || 'admin') + '/' + newClientMsgId() + '.' + ext;
-    const { error: upErr } = await supabaseClient.storage.from('chat-attachments').upload(path, file, { contentType: file.type, upsert: false });
-    if (upErr) { alert('사진 올리기에 실패했습니다: ' + upErr.message); return; }
-    const { error } = await insertChatRow({ content: '(사진)', attachment_path: path });
-    if (error) { alert('사진 전송에 실패했습니다: ' + error.message); return; }
-    loadChatMessages();
+    const msgId = newClientMsgId();
+    const path = ctx.req + '/' + (ctx.offer || 'admin') + '/' + msgId + '.' + ext;
+    setChatSending(true);
+    try {
+      const bucket = supabaseClient.storage.from('chat-attachments');
+      const { error: upErr } = await bucket.upload(path, file, { contentType: file.type, upsert: false });
+      if (upErr) { alert('사진 올리기에 실패했습니다: ' + upErr.message); return; }
+      const { error } = await insertChatRow(ctx, { content: '(사진)', attachment_path: path }, msgId);
+      if (error) {
+        try { if (typeof bucket.remove === 'function') await bucket.remove([path]); } catch (e) { /* 서버 정리 작업이 처리 */ }
+        alert('사진 전송에 실패했습니다: ' + error.message);
+        return;
+      }
+    } finally {
+      if (chatIsLive(ctx)) setChatSending(false);
+    }
+    if (chatIsLive(ctx)) catchUpChat(ctx);
   }
+
+  // 진단·테스트용(상태 읽기·방 열기만. 권한은 서버가 확인)
+  window.__chat = {
+    open: openChatModal,
+    state: () => ({ open: !!chatCtx, msgs: chatMsgs.length, photos: Object.keys(chatPhotoCache.urls).length, sending: chatSending })
+  };
 
   const sendChatBtn = document.getElementById('sendChatBtn');
   if (sendChatBtn) sendChatBtn.onclick = sendChatMessage;
@@ -2440,7 +2585,19 @@ document.addEventListener('DOMContentLoaded', () => {
     box.querySelectorAll('[data-inbox-id]').forEach(btn => btn.addEventListener('click', async () => {
       const n = data.find(x => x.id === btn.dataset.inboxId);
       if (!n) return;
-      if (!n.read_at) await supabaseClient.rpc('mark_notifications_read', { p_ids: [n.id] });
+      if (!n.read_at) {
+        let failed = false;
+        try { const { error: e } = await supabaseClient.rpc('mark_notifications_read', { p_ids: [n.id] }); failed = !!e; } catch (e) { failed = true; }
+        if (!failed) {
+          // 누른 알림만 바로 읽음으로 표시(목록 전체를 다시 그리지 않음)
+          n.read_at = new Date().toISOString();
+          btn.style.background = '#fff';
+          const b = btn.querySelector('b');
+          if (b) b.textContent = b.textContent.replace(/^● /, '');
+        } else {
+          console.warn('알림 읽음 처리 실패');
+        }
+      }
       refreshUnreadBadges();
       if (n.link) openDeepLink(n.link);
     }));
@@ -2448,24 +2605,50 @@ document.addEventListener('DOMContentLoaded', () => {
   const inboxReadAllBtn = document.getElementById('inboxReadAllBtn');
   if (inboxReadAllBtn) inboxReadAllBtn.onclick = async () => {
     const { error } = await supabaseClient.rpc('mark_notifications_read', { p_ids: null });
-    if (error) { alert('처리에 실패했습니다.'); return; }
+    if (error) { alert('읽음 처리에 실패했습니다. 잠시 후 다시 시도해주세요.'); return; }
     refreshUnreadBadges();
     renderInbox();
   };
 
-  // 알림·푸시 링크 열기: /#request=<id> → 내 요청이면 받은 제안·내역, 아니면 내 지원 현황 / 둘러보기
+  // 알림·푸시 링크 열기
+  //   /#request=<id>               내 요청이면 받은 제안·내역, 아니면 내 지원 현황 / 둘러보기
+  //   /#chat=<요청 id>:<견적 id|admin>  해당 대화방 바로 열기 (서버가 참여자인지 다시 확인: 아니면 빈 방·전송 거부)
+  // 로그인 전이면 링크를 기억했다가 로그인 후 열고, 권한은 로그인한 계정으로 다시 확인한다.
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  const PENDING_LINK_KEY = 'pendingDeepLink';
   async function openDeepLink(link) {
     let url;
     try { url = new URL(link, window.location.origin); } catch (e) { return; }
     if (url.origin !== window.location.origin) return; // 외부 주소는 열지 않음
     if (/admin\.html$/.test(url.pathname)) { window.location.href = url.pathname + url.hash; return; }
-    const m = /^#request=(.+)$/.exec(url.hash || '');
-    if (!m || !UUID_RE.test(m[1])) { await openMyPageModal(); return; }
-    const requestId = m[1];
-    await openMyPageModal();
     const { data: { session } } = await supabaseClient.auth.getSession();
-    if (!session) return;
+    const chat = /^#chat=([0-9a-f-]{36}):([0-9a-f-]{36}|admin)$/i.exec(url.hash || '');
+    const reqm = /^#request=(.+)$/.exec(url.hash || '');
+    if (!session) {
+      if (chat || (reqm && UUID_RE.test(reqm[1]))) {
+        try { sessionStorage.setItem(PENDING_LINK_KEY, url.hash); } catch (e) { /* 무시 */ }
+        alert('로그인하면 알림의 내용을 바로 열어드릴게요.');
+        const loginBtnEl = document.getElementById('loginBtn');
+        if (loginBtnEl) loginBtnEl.click();
+      }
+      return;
+    }
+    if (chat && UUID_RE.test(chat[1]) && (chat[2] === 'admin' || UUID_RE.test(chat[2]))) {
+      const requestId = chat[1], offerId = chat[2] === 'admin' ? null : chat[2];
+      const { data: req } = await supabaseClient.from('work_requests').select('id, user_id').eq('id', requestId).maybeSingle();
+      let role = null;
+      if (req && req.user_id === session.user.id) role = 'customer';
+      else if (offerId) {
+        const { data: off } = await supabaseClient.from('offers').select('id').eq('id', offerId).eq('company_id', session.user.id).maybeSingle();
+        if (off) role = 'company';
+      }
+      if (!role) { alert('이 대화를 열 수 있는 계정이 아닙니다. 다른 계정으로 로그인했는지 확인해주세요.'); return; }
+      await openChatModal(requestId, offerId, role, role === 'company' ? '고객과 채팅' : (offerId ? '업체와 채팅' : '문의 채팅'));
+      return;
+    }
+    if (!reqm || !UUID_RE.test(reqm[1])) { await openMyPageModal(); return; }
+    const requestId = reqm[1];
+    await openMyPageModal();
     const { data: req } = await supabaseClient.from('work_requests').select('id, user_id, status').eq('id', requestId).maybeSingle();
     if (req && req.user_id === session.user.id) {
       if (req.status === 'pending') { await openOffersView(requestId); return; }
@@ -2476,14 +2659,23 @@ document.addEventListener('DOMContentLoaded', () => {
     const { data: mine } = await supabaseClient.from('offers').select('id').eq('request_id', requestId).eq('company_id', session.user.id).limit(1);
     showMyPageView((mine && mine.length) ? 'MyOffers' : 'Browse');
   }
-  let deepLinkHandled = false;
+  let deepLinkBusy = false;
   async function handleDeepLink() {
-    if (deepLinkHandled) return;
-    const h = window.location.hash || '';
-    if (!/^#request=/.test(h)) return;
-    deepLinkHandled = true;
-    history.replaceState(null, '', window.location.pathname + window.location.search);
-    await openDeepLink('/' + h);
+    if (deepLinkBusy) return;
+    let h = window.location.hash || '';
+    if (/^#(request|chat)=/.test(h)) {
+      history.replaceState(null, '', window.location.pathname + window.location.search);
+    } else {
+      // 로그인 전에 기억해 둔 링크
+      const { data: { session } } = await supabaseClient.auth.getSession();
+      if (!session) return;
+      try { h = sessionStorage.getItem(PENDING_LINK_KEY) || ''; } catch (e) { h = ''; }
+      if (!h) return;
+    }
+    const { data: { session } } = await supabaseClient.auth.getSession();
+    if (session) { try { sessionStorage.removeItem(PENDING_LINK_KEY); } catch (e) { /* 무시 */ } }
+    deepLinkBusy = true;
+    try { await openDeepLink('/' + h); } finally { deepLinkBusy = false; }
   }
 
   // ===== 내 정산 (업체·작업자) =====
@@ -2956,6 +3148,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
           // 서버가 회원 ID로 대상 기기를 찾도록 연결 (기기 등록)
           try { if (OneSignal.login) await OneSignal.login(session.user.id); } catch (e) { /* 무시 */ }
+          // 휴대폰 푸시 동의(서버). 알림함은 동의와 상관없이 항상 받음
+          try { await supabaseClient.rpc('set_push_enabled', { p_on: true }); } catch (e) { /* 서버 기능 없음 */ }
           const regionChecks = document.getElementById('notifyRegionChecks');
           if (regionChecks && regionChecks.querySelector('input:checked')) await saveNotifyPreferences(true);
 
@@ -3025,10 +3219,10 @@ document.addEventListener('DOMContentLoaded', () => {
           if (OneSignal.User.PushSubscription && OneSignal.User.PushSubscription.optOut) {
             await OneSignal.User.PushSubscription.optOut();
           }
-          const regionBox = document.getElementById('notifyRegionBox');
-          if (regionBox && !regionBox.classList.contains('hidden')) await saveNotifyPreferences(false);
+          // 푸시 동의만 끔(지역·분야 설정과 알림함은 유지)
+          try { await supabaseClient.rpc('set_push_enabled', { p_on: false }); } catch (e) { /* 서버 기능 없음 */ }
           if (window.__checkNotifyStatus) window.__checkNotifyStatus();
-          alert('알림을 껐습니다. 더 이상 새 의뢰 알림이 오지 않아요.');
+          alert('휴대폰 푸시를 껐습니다. 새 알림은 마이페이지 > 알림함에서 계속 확인할 수 있어요.');
         } catch (err) {
           console.error('알림 끄기 오류:', err);
           alert('알림을 끄는 중 문제가 발생했습니다: ' + (err.message || err));

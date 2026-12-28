@@ -55,15 +55,20 @@
       signUp: async (o) => { calls.push({ kind: 'signUp', email: o.email }); return ok({ user: { id: cfg.newUserId || 'new-user' } }); },
       signInWithPassword: async () => ok({}),
       signInWithOAuth: async () => ok({}),
-      signOut: async () => ({ error: null }),
-      onAuthStateChange: () => ({ data: { subscription: { unsubscribe() {} } } }),
+      signOut: async () => { calls.push({ kind: 'signOut' }); cfg.session = null; (window.__authCbs || []).forEach((cb) => cb('SIGNED_OUT', null)); return { error: null }; },
+      onAuthStateChange: (cb) => { (window.__authCbs = window.__authCbs || []).push(cb); return { data: { subscription: { unsubscribe() {} } } }; },
       updateUser: async () => ok({}),
     },
     storage: {
       from: (bucket) => ({
-        upload: async (p, file, opts) => { calls.push({ kind: 'upload', bucket, path: p, contentType: opts && opts.contentType }); return { error: null }; },
+        upload: async (p, file, opts) => {
+          calls.push({ kind: 'upload', bucket, path: p, contentType: opts && opts.contentType });
+          if (cfg.uploadDelay) await new Promise((r) => setTimeout(r, cfg.uploadDelay));
+          return { error: null };
+        },
+        remove: async (paths) => { calls.push({ kind: 'remove', bucket, paths }); return { data: [], error: null }; },
         getPublicUrl: () => ({ data: { publicUrl: '' } }),
-        createSignedUrls: async (paths) => ok(cfg.signed ? paths.map((x) => ({ path: x, signedUrl: cfg.signed })) : []),
+        createSignedUrls: async (paths, ttl) => { calls.push({ kind: 'sign', bucket, paths, ttl }); return ok(cfg.signed ? paths.map((x) => ({ path: x, signedUrl: cfg.signed })) : []); },
       }),
     },
     // 실시간 구독 흉내: 테스트가 window.__rtEmit(row) 로 새 메시지를 밀어 넣거나 __rtStatus('CHANNEL_ERROR') 로 끊김을 만든다

@@ -23,6 +23,7 @@ select t.expect_error($$select public.set_notification_preferences(true, array['
 select t.expect_error($$select public.set_notification_preferences(true, array['화성시청앞'], array['demolition'])$$, '22023', '[알림 설정] 알 수 없는 지역 거부');
 select public.set_notification_preferences(true, array['서울특별시'], array['demolition']);
 select t.eq((select regions from public.notification_preferences where user_id = auth.uid()), array['서울'], '[알림 설정] 지역 이름 정리(서울특별시 → 서울)');
+select public.set_push_enabled(true);  -- 업체1만 휴대폰 푸시 동의(REV-004: 알림함과 분리)
 commit;
 begin;
 set local role authenticated;
@@ -35,6 +36,10 @@ set local request.jwt.claim.sub = '00000000-0000-0000-0000-000000000003';
 select public.set_notification_preferences(true, array['전국'], array['일반인부']);
 select t.eq((select count(*) from public.notification_preferences), 1::bigint, '[알림 설정] 다른 회원의 알림 설정은 안 보임');
 commit;
+
+-- 의뢰인·관리자도 휴대폰 푸시 동의(발송 대기열 테스트용). 업체2·작업자는 동의 없음 → 알림함만
+insert into public.notification_preferences (user_id, push_enabled) values (:C, true), ('00000000-0000-0000-0000-00000000000a', true)
+on conflict (user_id) do update set push_enabled = true;
 
 -- ---------- 새 요청 → 서버가 대상 결정 ----------
 begin;
