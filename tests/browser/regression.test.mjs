@@ -357,7 +357,7 @@ test('[운영센터] 실제 집계만 표시, 미연동은 0 대신 "미연동",
   await page.setViewportSize({ width: 1100, height: 1400 });
   await page.waitForSelector('#opsTabBtn', { state: 'visible' });
   await page.click('#opsTabBtn');
-  await page.waitForSelector('.ops-kpi');
+  await page.waitForSelector('.x-kpi');
   await page.waitForSelector('[data-refund-approve]');
   await page.waitForSelector('[data-notify-retry]');
   const kpi = await page.locator('#opsKpis').innerText();
