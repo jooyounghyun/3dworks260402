@@ -1,7 +1,9 @@
 -- =====================================================================
--- [테스트 프로젝트 전용] 가짜 데이터: 결제 대기 의뢰 2건(공사 1건, 금액 50,000원 / 1,000원)
--- 실행 전: 테스트 프로젝트에서 가짜 계정 3개(의뢰인·업체·관리자)를 회원가입으로 만들고, 그 UUID 를 아래 변수로 넘긴다.
---   psql "$TEST_DB_URL" -v customer=<UUID> -v company=<UUID> -v admin=<UUID> -f 05_seed_test_data.sql
+-- [테스트 프로젝트 전용] 가짜 데이터: 결제 대기 의뢰 2건(철거 50,000원 / 폐기물 1,000원)
+-- 가짜 계정 3개를 먼저 Supabase 대시보드 Authentication > Add user 로 만든다(Auto Confirm 체크):
+--   의뢰인 p01000000001@3dsolver.app / 업체 p01000000002@3dsolver.app / 관리자 p01000000003@3dsolver.app
+--   (사이트 로그인은 전화번호 010-0000-0001 처럼 입력. 가짜 번호라 실제 사람과 무관)
+-- 실행: bash deploy/rev005-test-env/apply_test_env.sh --seed
 -- 운영 회원 정보·운영 데이터를 복사하지 않는다.
 -- =====================================================================
 \set ON_ERROR_STOP on
@@ -11,15 +13,30 @@ do $$ begin
   end if;
 end $$;
 begin;
-update public.profiles set is_admin = true where id = :'admin';
-update public.profiles set user_type = 'company', company_name = '테스트업체' where id = :'company';
-insert into public.work_requests (id, user_id, request_type, payload) values
-  ('7e570000-0000-0000-0000-000000000001', :'customer', 'demolition', '{"fields":{"demoLocation":"테스트시 테스트구"}}'),
-  ('7e570000-0000-0000-0000-000000000002', :'customer', 'waste', '{"fields":{"wasteLocation":"테스트시 테스트구"}}')
+create temp table seed_users on commit drop as
+select (select id from auth.users where email = 'p01000000001@3dsolver.app') as customer,
+       (select id from auth.users where email = 'p01000000002@3dsolver.app') as company,
+       (select id from auth.users where email = 'p01000000003@3dsolver.app') as admin;
+do $$ begin
+  if exists (select 1 from seed_users where customer is null or company is null or admin is null) then
+    raise exception '가짜 계정 3개(p01000000001~3@3dsolver.app)를 먼저 대시보드에서 만들어 주세요.';
+  end if;
+end $$;
+insert into public.profiles (id, user_type) select customer, 'user' from seed_users on conflict (id) do nothing;
+insert into public.profiles (id, user_type) select company, 'company' from seed_users on conflict (id) do nothing;
+insert into public.profiles (id, user_type) select admin, 'user' from seed_users on conflict (id) do nothing;
+update public.profiles set is_admin = true where id = (select admin from seed_users);
+update public.profiles set user_type = 'company', company_name = '테스트업체' where id = (select company from seed_users);
+insert into public.work_requests (id, user_id, request_type, payload)
+select v.id, s.customer, v.t, v.p from seed_users s, (values
+  ('7e570000-0000-0000-0000-000000000001'::uuid, 'demolition', '{"fields":{"demoLocation":"테스트시 테스트구"}}'::jsonb),
+  ('7e570000-0000-0000-0000-000000000002'::uuid, 'waste', '{"fields":{"wasteLocation":"테스트시 테스트구"}}'::jsonb)) v(id, t, p)
 on conflict (id) do nothing;
-insert into public.offers (id, request_id, company_id, price, price_amount, status) values
-  ('7e570000-0000-0000-0000-0000000000a1', '7e570000-0000-0000-0000-000000000001', :'company', '50,000원', 50000, 'pending'),
-  ('7e570000-0000-0000-0000-0000000000a2', '7e570000-0000-0000-0000-000000000002', :'company', '1,000원', 1000, 'pending')
+insert into public.offers (id, request_id, company_id, price, price_amount, status)
+select v.id, v.r, s.company, v.price, v.amt, 'pending' from seed_users s, (values
+  ('7e570000-0000-0000-0000-0000000000a1'::uuid, '7e570000-0000-0000-0000-000000000001'::uuid, '50,000원', 50000),
+  ('7e570000-0000-0000-0000-0000000000a2'::uuid, '7e570000-0000-0000-0000-000000000002'::uuid, '1,000원', 1000)) v(id, r, price, amt)
 on conflict (id) do nothing;
 commit;
--- 의뢰인 계정으로 로그인해 견적 선택 → 마감(결제 대기) → 결제하기 순서로 테스트한다(화면 경로 그대로).
+select count(*) as 가짜_의뢰 from public.work_requests where id::text like '7e570000%';
+-- 의뢰인 계정(010-0000-0001)으로 로그인 → 받은 제안 보기 → 견적 선택 → 결제하기 순서로 테스트(화면 경로 그대로).

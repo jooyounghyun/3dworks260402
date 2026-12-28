@@ -86,43 +86,64 @@
 
 ## 6. 격리 테스트 환경 (운영과 완전히 분리)
 
-**운영 데이터·회원정보는 복사하지 않는다.** 테스트 프로젝트는 빈 DB + 가짜 계정만.
+**운영 DB 에는 접속하지 않고, 운영 데이터·회원정보는 복사하지 않는다.** 테스트 프로젝트는 운영과 같은 "빈 구조" + 가짜 계정만.
+모든 도구는 대상 DB 에 테스트 표시 테이블(`zz_test_environment_marker`)이 없으면 아무것도 하지 않고 멈춘다(운영 오적용 방지). 운영에는 이 표시를 만들지 않는다.
+DB 연결 문자열·비밀키는 실행할 때 붙여넣기만 하고 파일·채팅·이슈에 남기지 않는다.
 
-### 6-1. 대표님이 하실 일 (발급·입력만, 채팅·이슈에 값 적지 않기)
-1. Supabase 새 프로젝트 생성 (무료 플랜, 이름 예: `3dworks-test`) — 신규 유료 계약 아님
-2. 그 프로젝트 SQL Editor 에서 테스트 표시 테이블 1개 생성:
-   `create table public.zz_test_environment_marker(note text); insert into public.zz_test_environment_marker values ('test project');`
-   (이 표시가 없는 DB 에는 적용 스크립트가 아무것도 하지 않고 멈춤 → 운영 오적용 방지)
-3. 운영과 같은 기본 테이블(profiles, work_requests, offers, messages, support_inquiries, Storage 버킷 `work-photos`·`portfolio-photos`)을 만드는 기준 스키마 적용 — 운영에서 **스키마만** 내보내기(데이터 제외). 방법은 진행 시 안내
-4. PortOne 콘솔 > 결제 연동 > **테스트** 탭 > 웹훅: URL `https://<테스트프로젝트ref>.supabase.co/functions/v1/portone-webhook`, 버전 2024-04-25, `application/json` 저장 → 테스트 웹훅 시크릿 발급
-5. 테스트 프로젝트 Edge Function Secrets 에 직접 입력:
-   `PORTONE_ENV=test`, `PORTONE_STORE_ID`, `PORTONE_API_SECRET`(테스트용 V2 API Secret), `PORTONE_WEBHOOK_SECRET`(4번 값)
-   (`REFUNDS_LIVE`, `NOTIFY_MODE`, OneSignal 키는 넣지 않음 → 환불·푸시는 가짜)
-6. 테스트 사이트: Cloudflare Pages 미리보기에 `deploy/rev005-test-env/config.test.example.js` 형식으로 테스트 프로젝트 URL·publishable 키만 넣은 브랜치 배포 (운영 `config.js` 는 그대로)
+### 6-0. 준비물 (대표 PC, 12월 백업 때 쓰던 UCRT64/Git Bash)
+- PostgreSQL 도구(psql·pg_restore): 백업 때 설치한 것 그대로
+- 12월 백업 폴더의 `db-….dump` 파일 (핫픽스 적용 전 운영 구조. 여기서 **구조만** 꺼냄)
+- 저장소 개발 브랜치 내려받기:
+  `git clone -b claude/awesome-hamilton-eauxis https://github.com/jooyounghyun/3dworks260402.git 3dworks-test && cd 3dworks-test`
+- Edge Function 배포용 Node.js LTS (없으면 설치) — `npx supabase` 사용
 
-### 6-2. 개발 쪽 실행 순서 (테스트 프로젝트 한정)
-```bash
-TEST_DB_URL='<테스트 프로젝트 DB 주소>' bash deploy/rev005-test-env/apply_test_env.sh
-```
+### 6-1. 순서
+| # | 누가 | 할 일 | 결과 확인 |
+|---|---|---|---|
+| 1 | 대표 | Supabase 새 프로젝트(무료) `3dworks-test`, 지역 Seoul. DB 비밀번호는 PC 에만 | 새 프로젝트 주소 |
+| 2 | 대표 | 테스트 프로젝트 SQL Editor: `create table public.zz_test_environment_marker(note text); insert into public.zz_test_environment_marker values ('test project');` | 1 row |
+| 3 | 대표 | `bash deploy/rev005-test-env/make_base_schema.sh <백업폴더>/db-….dump` → 테스트 프로젝트 Session pooler 연결 문자열 붙여넣기 | "기본 구조 생성 완료", 회원·의뢰 0 |
+| 4 | 대표 | `bash deploy/rev005-test-env/apply_test_env.sh` (같은 연결 문자열) | "마이그레이션 적용 완료" |
+| 5 | 대표 | 대시보드 Authentication > Add user ×3, Auto Confirm: `p01000000001@3dsolver.app`(의뢰인)·`…02`(업체)·`…03`(관리자), 비밀번호는 각자 정함 | 3명 |
+| 6 | 대표 | `bash deploy/rev005-test-env/apply_test_env.sh --seed` | 가짜 의뢰 2 |
+| 7 | 대표 | PortOne 콘솔 > 결제 연동 > 연동 정보: 상점 ID, KG이니시스 V2 **테스트** 채널 키 확인 → `apply_test_env.sh --channel` 에 입력(공개 식별자) | 결제환경 test, 열림 t |
+| 8 | 대표 | PortOne 콘솔 > 결제 연동 > **테스트** > 웹훅: `https://<테스트ref>.supabase.co/functions/v1/portone-webhook`, 2024-04-25, application/json → 웹훅 시크릿 발급 | whsec_… (적지 말 것) |
+| 9 | 대표 | PortOne V2 API Secret: 테스트 전용으로 새로 발급(이름 "3dworks-test", 테스트 끝나면 폐기) | (적지 말 것) |
+| 10 | 대표 | 테스트 프로젝트 Edge Functions > Secrets: `PORTONE_ENV=test`, `PORTONE_STORE_ID`, `PORTONE_API_SECRET`(9번), `PORTONE_WEBHOOK_SECRET`(8번). `REFUNDS_LIVE`·`NOTIFY_MODE`·OneSignal 키는 넣지 않음 | 4개 |
+| 11 | 대표 | `npx supabase@latest login` 후 저장소 폴더에서 `bash deploy/rev005-test-env/deploy_test_functions.sh <테스트ref>` (운영 ref 면 중단, 로그인 필요 3개·서명 검증 2개를 나눠 배포) | 5개 배포 |
+| 12 | 대표 | `bash deploy/rev005-test-env/make_test_site.sh` → 테스트 주소·publishable 키 입력 → 생긴 `3dworks-test-site` 폴더를 Cloudflare Pages **새 프로젝트(직접 업로드)** `3dworks-test` 로 업로드 | `3dworks-test.pages.dev`, 상단 빨간 "테스트 사이트" 띠 |
+| 13 | 대표 → 개발 | 1~12 완료 여부만 Issue #6 에 체크(값은 적지 않음) | — |
+| 14 | 대표(화면) + 개발(결과 판독) | 6-3 시나리오 진행, 결과는 관리자 화면·`03_postcheck_readonly.sql` 결과로 공유 | — |
+
+- 테스트 사이트는 운영 Pages 프로젝트·운영 `config.js` 와 무관한 별도 프로젝트. 휴대폰 푸시(OneSignal)는 제거, 검색 노출 차단.
+- `make_test_site.sh` 는 운영 주소·secret/service_role 키를 넣으면 멈춘다.
+- PortOne 상점 ID 는 테스트·실연동 공용이지만, LIVE 채널이 0개이고 DB·함수가 모두 test 로 묶여 있어 실결제는 일어나지 않는다.
+
+### 6-2. 적용 원칙
 - `supabase db push` 를 쓰지 않고 파일 단위 적용. 이력 테이블은 건드리지 않음
 - 적용 순서: 20261216000001 → 20261216000002 → 20261217000001 → 20261225000001 → 20261225000002 → 20261225000003 → 20261228000001
-- 끝나면 `03_postcheck_readonly.sql` 자동 실행
-- 그 다음 `app_settings` 에 `payment_environment="test"`, `payment_channel`(테스트 채널 공개값) 입력
-- 가짜 계정 3개(의뢰인·업체·관리자) 가입 후 `05_seed_test_data.sql` 로 결제 대기 의뢰 2건(50,000원·1,000원)
-- Edge Function 5개 배포: payment-complete, portone-webhook, refund-process, notify-dispatch, payment-reconcile
+  (테스트 프로젝트는 핫픽스 전 구조에서 시작하므로 핫픽스 파일부터 적용. **운영에는 20261216000001 을 다시 적용하지 않음**)
+- 끝나면 `03_postcheck_readonly.sql` 자동 실행. 결제 환경은 `--channel` 전까지 disabled
 
 ### 6-3. 실제 PG 테스트 시나리오 (아직 미실행)
-1. 카드 테스트 결제 → 확정, 관리자 화면에 테스트 배지·지표 제외
+1. 카드 테스트 결제(1,000원 의뢰) → 확정, 관리자 화면에 테스트 배지·지표 제외
 2. 가상계좌 발급 → 본인에게만 계좌 안내 → 테스트 입금 → 웹훅 확정
 3. 기한 지난 뒤 입금(가능하면) → `needs_review`
-4. 웹훅 끄고 결제 → `payment-reconcile` 로 재조회 확정
+4. 웹훅 끄고 결제 → 관리자 `payment-reconcile` 로 재조회 확정
 5. 결제창 닫기·실패 → `failed`
-6. 같은 웹훅 재전송 → 중복 반영 없음
+6. PortOne 콘솔에서 같은 웹훅 재전송 → 중복 반영 없음
 
-### 6-4. 되돌리기
+### 6-4. 되돌리기·정리
 - 결제만 즉시 막기: `04_kill_switch.sql` (데이터 삭제 없음)
-- 테스트 프로젝트 전체: 스키마를 거꾸로 지우지 않고 프로젝트를 새로 만들어 다시 적용
+- 테스트 프로젝트 전체: 스키마를 거꾸로 지우지 않고 프로젝트를 삭제·새로 만들어 다시 적용
+- 테스트 끝: 테스트용 API Secret 폐기, 테스트 웹훅 삭제(또는 비활성), Pages `3dworks-test` 삭제 가능
 - 운영: 이번 변경을 적용하지 않았으므로 되돌릴 것 없음
+
+### 6-5. 검증 필요 (테스트 프로젝트에서 처음 확인)
+- 백업 파일에서 꺼낸 구조가 새 Supabase 프로젝트에 오류 없이 들어가는지(로컬 흉내 환경에서는 통과, 실 Supabase 는 미확인. 실패하면 한 트랜잭션이라 아무것도 남지 않음)
+- PortOne V2 API Secret 을 여러 개 발급·폐기할 수 있는지
+- `supabase functions deploy` 가 대표 PC 에서 Docker 없이 되는지
+- 테스트 채널 결제창이 `*.pages.dev` 에서 열리는지
 
 ## 7. 운영 반영 때의 원칙 (별도 승인 전 실행 금지)
 - 운영 이력에는 핫픽스가 `20261226052645` 로 있으므로 `20261216000001` 은 **다시 적용하지 않는다**
@@ -135,4 +156,4 @@ TEST_DB_URL='<테스트 프로젝트 DB 주소>' bash deploy/rev005-test-env/app
 - DB: 결제 격리 `29`, 채팅·알림 `28`/`28b`, 동시성 `30`
 - 함수: PortOne 조회 스냅샷·웹훅 서명(공식 SDK 교차)·재조회·환불 환경
 - 화면: fail-closed 4종, 테스트 결제 표시, 가상계좌 안내, 채팅 경합·로그아웃·사진·재연결·딥링크
-- 패키지: 테스트 표시 없는 DB 적용 거부 → 표시 후 적용 → 가짜 데이터 → 긴급 차단
+- 패키지: 운영 흉내 DB(가짜 개인정보) 덤프 → 새 프로젝트 흉내에 구조만 생성(데이터 0건 확인) → 표시 없는 DB 거부 → 마이그레이션 → 채널 입력 → 가짜 데이터 → 긴급 차단 → 테스트 사이트 폴더(운영 주소·secret 키 거부)
