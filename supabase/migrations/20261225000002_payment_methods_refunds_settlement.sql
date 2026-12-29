@@ -63,16 +63,42 @@ $$;
 revoke all on function public.payments_open() from public, anon;
 grant execute on function public.payments_open() to authenticated, service_role;
 
+-- 테스트 결제 허용 계정(REV-005 검수 P0). test 환경에서는 이 목록의 계정만 결제를 시작할 수 있다.
+--   브라우저 역할(anon/authenticated)은 읽기·쓰기 모두 불가. SQL Editor(postgres) 또는 service_role 로만 관리.
+create table if not exists public.payment_test_accounts (
+  user_id   uuid primary key references auth.users(id) on delete cascade,
+  note      text,
+  added_at  timestamptz not null default now()
+);
+alter table public.payment_test_accounts enable row level security;
+revoke all on public.payment_test_accounts from public, anon, authenticated;
+grant all on public.payment_test_accounts to service_role;
+
+-- 지금 호출한 사람이 결제를 시작할 수 있는가
+--   live: 누구나(로그인 필요는 각 함수가 확인) / test: 허용 계정만, 서버 역할은 허용 / disabled: 아무도
+create or replace function public.payment_caller_allowed()
+returns boolean
+language sql stable security definer set search_path = '' as $$
+  select case public.payment_environment()
+    when 'live' then true
+    when 'test' then coalesce(current_setting('role', true), '') not in ('anon', 'authenticated')
+                     or exists (select 1 from public.payment_test_accounts a where a.user_id = auth.uid())
+    else false end
+$$;
+revoke all on function public.payment_caller_allowed() from public, anon;
+grant execute on function public.payment_caller_allowed() to authenticated, service_role;
+
 -- 화면에 보여줄 결제 설정(비밀 아님). enabled=false 면 화면은 결제를 시작하지 않는다(카드 기본값으로 넘어가지 않음).
+-- test 환경에서 허용 계정이 아니면 상점 ID·채널 키를 내려주지 않는다.
 create or replace function public.payment_public_config()
 returns jsonb
 language sql stable security definer set search_path = '' as $$
   select jsonb_build_object(
-    'enabled', public.payments_open(),
+    'enabled', public.payments_open() and public.payment_caller_allowed(),
     'environment', public.payment_environment(),
     'live', public.payment_environment() = 'live',
-    'store_id', case when public.payments_open() then public.payment_channel_setting('store_id') end,
-    'channel_key', case when public.payments_open() then public.payment_channel_setting('channel_key') end,
+    'store_id', case when public.payments_open() and public.payment_caller_allowed() then public.payment_channel_setting('store_id') end,
+    'channel_key', case when public.payments_open() and public.payment_caller_allowed() then public.payment_channel_setting('channel_key') end,
     'methods', coalesce((select value from public.app_settings where key = 'payment_methods_enabled'), '["CARD"]'::jsonb),
     'virtual_account_valid_hours', coalesce((select value from public.app_settings where key = 'virtual_account_valid_hours'), '24'::jsonb))
 $$;
@@ -91,6 +117,8 @@ alter table public.payments
   add column if not exists environment    text,          -- 결제 준비 당시 환경(test | live)
   add column if not exists channel_key    text,          -- 결제 준비 당시 허용 채널 키(공개값)
   add column if not exists pg_paid_at     timestamptz,   -- PortOne 이 알려준 결제(입금) 시각
+  add column if not exists review_reason  text,          -- 상태와 별개로 관리자 확인이 필요한 사유(취소 금액 이상 등)
+  add column if not exists review_flagged_at timestamptz, -- null 이 아니면 운영센터 '확인 필요'에 포함
   add column if not exists is_test        boolean generated always as (channel_mode = 'TEST') stored;
 
 alter table public.payments drop constraint if exists payments_pay_method_check;
@@ -151,6 +179,9 @@ begin
   end if;
   if not public.payments_open() then
     raise exception '결제가 아직 열리지 않았습니다. (결제 환경 미설정)' using errcode = '55000';
+  end if;
+  if not public.payment_caller_allowed() then
+    raise exception '테스트 결제는 승인된 테스트 계정만 할 수 있습니다.' using errcode = '42501';
   end if;
   if not exists (select 1 from public.app_settings s, jsonb_array_elements_text(s.value) m
                   where s.key = 'payment_methods_enabled' and m = v_method) then
@@ -360,6 +391,33 @@ begin
   return null;
 end $$;
 revoke all on function public.pg_identity_problem(public.payments, jsonb) from public, anon, authenticated;
+
+-- 결제수단·통화·결제 요청 금액(PortOne amount.total)이 결제 준비 때 값과 같은지. 값이 없으면 문제로 본다.
+create or replace function public.pg_amount_problem(p_pay public.payments, p_pg jsonb)
+returns text
+language plpgsql stable security definer set search_path = '' as $$
+begin
+  if coalesce(p_pg ->> 'method', '') <> p_pay.pay_method then
+    return format('method mismatch: expected %s, got %s', p_pay.pay_method, coalesce(p_pg ->> 'method', 'missing'));
+  end if;
+  if coalesce(p_pg ->> 'currency', '') <> p_pay.currency then
+    return format('currency mismatch: expected %s, got %s', p_pay.currency, coalesce(p_pg ->> 'currency', 'missing'));
+  end if;
+  if jsonb_typeof(p_pg -> 'amount_total') is distinct from 'number' or (p_pg ->> 'amount_total')::numeric <> p_pay.amount then
+    return format('amount total mismatch: expected %s, got %s', p_pay.amount, coalesce(p_pg ->> 'amount_total', 'missing'));
+  end if;
+  return null;
+end $$;
+revoke all on function public.pg_amount_problem(public.payments, jsonb) from public, anon, authenticated;
+
+-- 상태는 그대로 두고 관리자 확인 표시만(이미 확정된 결제 등)
+create or replace function public.flag_payment_review(p_id uuid, p_reason text)
+returns void
+language sql security definer set search_path = '' as $$
+  update public.payments set review_reason = left(p_reason, 500), review_flagged_at = coalesce(review_flagged_at, now()), updated_at = now()
+   where id = p_id
+$$;
+revoke all on function public.flag_payment_review(uuid, text) from public, anon, authenticated;
 
 -- ---------------------------------------------------------------------
 -- 4. 결제 확정 (service_role 전용)
@@ -592,7 +650,7 @@ begin
   select * into v_pay from public.payments where payment_id = p_payment_id for update;
   if not found then return 'not_found'; end if;
   if v_pay.status not in ('ready', 'virtual_account_issued') then return 'unchanged'; end if;
-  v_reason := public.pg_identity_problem(v_pay, p_pg);
+  v_reason := coalesce(public.pg_identity_problem(v_pay, p_pg), public.pg_amount_problem(v_pay, p_pg));
   if v_reason is not null then
     update public.payments set status = 'needs_review', portone_status = p_portone_status,
            failure_reason = left('failure ignored: ' || v_reason, 500), updated_at = now()
@@ -608,10 +666,13 @@ end $$;
 revoke all on function public.mark_payment_failed(text, text, text, jsonb) from public, anon, authenticated;
 grant execute on function public.mark_payment_failed(text, text, text, jsonb) to service_role;
 
--- PG 취소 기록
---   - 결제 정보가 다르면 바꾸지 않음(검토 대상)
---   - 입금 전 취소 → cancelled. 확정 전에 부분취소가 먼저 오면 자동 처리하지 않고 검토 대상
---   - 누적 취소액: 같으면 그대로, 줄어든 값(늦게 온 옛 웹훅)은 무시, 결제액 초과는 검토 대상
+-- PG 취소 기록 (계약형 검증: 값이 이상하면 상태를 바꾸지 않고 관리자 확인)
+--   - 결제 ID·상점·채널·환경(pg_identity_problem), 결제수단·통화·요청 금액(pg_amount_problem)이 다르거나 없으면 검토
+--   - 누적 취소액(PortOne amount.cancelled)이 없거나 음수 → 검토
+--   - 확정 전 결제: 취소액 0 의 전체 취소만 cancelled. 부분취소·돈이 오간 취소는 검토
+--   - 확정된 결제: 누적 취소액이 결제액 초과 → 검토 / 전체 취소인데 결제액 미달 → 환불 완료로 바꾸지 않고 검토
+--     부분취소: 0 또는 결제액과 같으면 검토, 같은 값(중복)·줄어든 값(늦은 옛 웹훅)은 무시
+--   - 검토 표시는 상태가 ready/가상계좌 발급이면 needs_review 로, 그 밖에는 review_flagged_at 으로(운영센터 '확인 필요')
 drop function if exists public.record_pg_cancellation(text, text, integer, text);
 create or replace function public.record_pg_cancellation(
   p_payment_id       text,
@@ -625,56 +686,69 @@ language plpgsql security definer set search_path = '' as $$
 declare
   v_pay    public.payments%rowtype;
   v_reason text;
-  v_total  integer;
+  v_total  integer := p_cancelled_amount;
+  v_pre    boolean;
 begin
   select * into v_pay from public.payments where payment_id = p_payment_id for update;
   if not found then
     return 'not_found';
   end if;
-
-  v_reason := public.pg_identity_problem(v_pay, p_pg);
-  if v_reason is not null then
-    update public.payments set failure_reason = left('cancellation ignored: ' || v_reason, 500), updated_at = now()
-     where id = v_pay.id;
-    if v_pay.status in ('ready', 'virtual_account_issued') then
-      update public.payments set status = 'needs_review', portone_status = p_portone_status where id = v_pay.id;
-    end if;
-    return 'needs_review';
-  end if;
-
-  if v_pay.status in ('ready', 'failed', 'virtual_account_issued', 'expired') then
-    if p_portone_status = 'PARTIAL_CANCELLED' then
-      update public.payments
-         set status = 'needs_review', portone_status = p_portone_status, refunded_amount = p_cancelled_amount,
-             failure_reason = 'partial cancellation arrived before payment was confirmed', updated_at = now()
-       where id = v_pay.id;
-      return 'needs_review';
-    end if;
-    update public.payments
-       set status = 'cancelled', portone_status = p_portone_status, failure_reason = p_reason, updated_at = now()
-     where id = v_pay.id;
-    return 'cancelled';
-  end if;
-
   if v_pay.status = 'refunded' then
     return 'already_refunded';
   end if;
+  v_pre := v_pay.status in ('ready', 'failed', 'virtual_account_issued', 'expired', 'cancelled');
 
-  if v_pay.status not in ('paid', 'refund_pending', 'partially_refunded',
-                          'duplicate_paid', 'amount_mismatch', 'needs_review') then
+  v_reason := coalesce(public.pg_identity_problem(v_pay, p_pg), public.pg_amount_problem(v_pay, p_pg));
+  if v_reason is null and p_portone_status not in ('CANCELLED', 'PARTIAL_CANCELLED') then
+    v_reason := 'unexpected cancellation status ' || coalesce(p_portone_status, 'missing');
+  end if;
+  if v_reason is null and (v_total is null or v_total < 0) then
+    v_reason := 'cancelled amount missing or negative';
+  end if;
+  if v_reason is null and v_pre then
+    if p_portone_status = 'PARTIAL_CANCELLED' then
+      v_reason := 'partial cancellation arrived before payment was confirmed';
+    elsif v_total > 0 then
+      v_reason := format('cancelled %s before payment was confirmed (money moved)', v_total);
+    elsif v_pay.status = 'cancelled' then
+      return 'cancelled';
+    else
+      update public.payments
+         set status = 'cancelled', portone_status = p_portone_status, failure_reason = p_reason, updated_at = now()
+       where id = v_pay.id;
+      return 'cancelled';
+    end if;
+  end if;
+  if v_reason is null and v_pay.status not in ('paid', 'refund_pending', 'partially_refunded',
+                                               'duplicate_paid', 'amount_mismatch', 'needs_review') then
     return 'invalid_state';
   end if;
+  if v_reason is null and v_pay.paid_amount is null then
+    v_reason := 'confirmed payment without paid amount';
+  end if;
+  if v_reason is null and v_total > v_pay.paid_amount then
+    v_reason := format('cancelled total %s exceeds paid %s', v_total, v_pay.paid_amount);
+  end if;
+  if v_reason is null and p_portone_status = 'CANCELLED' and v_total < v_pay.paid_amount then
+    v_reason := format('full cancellation but cancelled total %s is below paid %s', v_total, v_pay.paid_amount);
+  end if;
+  if v_reason is null and p_portone_status = 'PARTIAL_CANCELLED' and (v_total = 0 or v_total = v_pay.paid_amount) then
+    v_reason := format('partial cancellation with total %s of paid %s', v_total, v_pay.paid_amount);
+  end if;
 
-  v_total := p_cancelled_amount;
-  if v_total is not null and v_pay.paid_amount is not null and v_total > v_pay.paid_amount then
-    update public.payments set failure_reason = format('cancelled total %s exceeds paid %s', v_total, v_pay.paid_amount), updated_at = now()
-     where id = v_pay.id;
+  if v_reason is not null then
+    if v_pay.status in ('ready', 'virtual_account_issued') then
+      update public.payments set status = 'needs_review', portone_status = p_portone_status,
+             failure_reason = left('cancellation: ' || v_reason, 500), updated_at = now()
+       where id = v_pay.id;
+    end if;
+    perform public.flag_payment_review(v_pay.id, 'cancellation: ' || v_reason);
     return 'needs_review';
   end if;
 
   if p_portone_status = 'CANCELLED' then
     update public.payments
-       set status = 'refunded', refunded_amount = greatest(coalesce(v_total, v_pay.paid_amount), coalesce(v_pay.refunded_amount, 0)),
+       set status = 'refunded', refunded_amount = v_total,
            portone_status = p_portone_status, refund_reason = coalesce(refund_reason, p_reason),
            refunded_at = now(), updated_at = now()
      where id = v_pay.id;
@@ -687,24 +761,19 @@ begin
        where id = v_pay.request_id and status in ('matched', 'completed', 'disputed');
     end if;
     return 'refunded';
-  elsif p_portone_status = 'PARTIAL_CANCELLED' then
-    if v_total is null or v_total <= 0 then
-      update public.payments set failure_reason = 'partial cancellation without amount', updated_at = now() where id = v_pay.id;
-      return 'needs_review';
-    end if;
-    if v_pay.status = 'partially_refunded' and v_total <= coalesce(v_pay.refunded_amount, 0) then
-      return 'partially_refunded';   -- 같은 값(중복) 또는 줄어든 값(옛 웹훅): 그대로
-    end if;
-    update public.payments
-       set status = 'partially_refunded', refunded_amount = v_total,
-           portone_status = p_portone_status, updated_at = now()
-     where id = v_pay.id;
-    update public.settlements set status = 'on_hold', hold_reason = '부분 환불: 정산액 재산정 필요', updated_at = now()
-     where payment_id = v_pay.id and status in ('scheduled', 'ready');
-    return 'partially_refunded';
   end if;
 
-  return 'invalid_state';
+  -- PARTIAL_CANCELLED
+  if v_pay.status = 'partially_refunded' and v_total <= coalesce(v_pay.refunded_amount, 0) then
+    return 'partially_refunded';   -- 같은 값(중복) 또는 줄어든 값(옛 웹훅): 그대로
+  end if;
+  update public.payments
+     set status = 'partially_refunded', refunded_amount = v_total,
+         portone_status = p_portone_status, updated_at = now()
+   where id = v_pay.id;
+  update public.settlements set status = 'on_hold', hold_reason = '부분 환불: 정산액 재산정 필요', updated_at = now()
+   where payment_id = v_pay.id and status in ('scheduled', 'ready');
+  return 'partially_refunded';
 end;
 $$;
 revoke all on function public.record_pg_cancellation(text, text, integer, text, jsonb) from public, anon, authenticated;

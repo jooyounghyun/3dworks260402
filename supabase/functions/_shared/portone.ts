@@ -45,8 +45,9 @@ const str = (v: unknown): string | null => (typeof v === "string" && v.length > 
  * 원문 PG 응답·계좌번호·고객 정보는 넣지 않는다.
  * 값이 없으면 null 로 두고, DB(pg_identity_problem)가 "없음 = 불일치"로 처리한다(fail-closed).
  */
-export function pgSnapshot(p: PortOnePayment, env: PaymentEnv): Record<string, string | null> {
+export function pgSnapshot(p: PortOnePayment, env: PaymentEnv): Record<string, string | number | null> {
   const isVa = p.method?.type === "PaymentMethodVirtualAccount";
+  const amt = (v: unknown) => (typeof v === "number" && Number.isSafeInteger(v) ? v : null);
   return {
     env,
     id: str(p.id),
@@ -55,6 +56,10 @@ export function pgSnapshot(p: PortOnePayment, env: PaymentEnv): Record<string, s
     channel_key: str(p.channel?.key),
     pg_provider: str(p.channel?.pgProvider),
     method: methodCode(p),
+    currency: str(p.currency),
+    amount_total: amt(p.amount?.total),
+    amount_paid: amt(p.amount?.paid),
+    amount_cancelled: amt(p.amount?.cancelled),
     paid_at: str(p.paidAt),
     va_expires_at: isVa ? str(p.method?.expiredAt) : null,
     va_issued_at: isVa ? str(p.method?.issuedAt) : null,
@@ -86,6 +91,18 @@ export function methodCode(p: PortOnePayment): string {
 
 export class ConfigError extends Error {}
 
+/**
+ * 운영 로그용: 오류 종류·HTTP 상태와 내부 사건 ID 만 남긴다(PG 응답 원문·개인정보를 로그에 쓰지 않음).
+ * 반환값(사건 ID)은 사용자 응답이나 관리자 화면에서 문의 번호로 쓸 수 있다.
+ */
+export function logIncident(tag: string, e: unknown, extra: Record<string, string | number | null> = {}): string {
+  const id = crypto.randomUUID().slice(0, 8);
+  const kind = e instanceof PortOneApiError ? "portone_api" : e instanceof ConfigError ? "config" : e instanceof Error ? "internal" : "unknown";
+  const http = e instanceof PortOneApiError ? e.httpStatus : null;
+  console.error(tag, JSON.stringify({ incident: id, kind, http, ...extra }));
+  return id;
+}
+
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
 
 export type RpcLike = (
@@ -113,8 +130,9 @@ export async function getPortOnePayment(
   );
   if (res.status === 404) return null;
   if (!res.ok) {
-    const text = await res.text().catch(() => "");
-    throw new PortOneApiError(`PortOne 결제 조회 실패 (${res.status}) ${text.slice(0, 200)}`, res.status);
+    // 응답 본문(PG 원문이 섞일 수 있음)은 읽지 않고 버린다. 상태 코드만 남긴다.
+    await res.body?.cancel().catch(() => {});
+    throw new PortOneApiError(`PortOne 결제 조회 실패 (HTTP ${res.status})`, res.status);
   }
   return (await res.json()) as PortOnePayment;
 }

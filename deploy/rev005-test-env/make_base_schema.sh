@@ -7,24 +7,15 @@
 # - 운영 DB 에는 접속하지 않는다. 이미 PC 에 있는 백업 파일(12월 백업, 핫픽스 적용 전 구조)에서 "구조"만 꺼낸다.
 # - 회원·의뢰·메시지 같은 데이터는 꺼내지 않는다(public 스키마는 --schema-only, 꺼낸 SQL 에 COPY/INSERT 가 있으면 중단).
 # - Storage 는 버킷 설정(이름·공개 여부·크기 제한)과 storage.objects 접근 정책만 옮긴다. 사진 파일은 옮기지 않는다.
-# - 대상 DB 에 테스트 표시 테이블(zz_test_environment_marker)이 없으면 아무것도 하지 않고 중단 → 운영 오적용 방지.
+# - 승인된 테스트 ref(TEST_PROJECT_REF)·연결 문자열의 프로젝트·DB 테스트 표시('test project:<ref>')가 모두 같아야 진행(lib_target.sh).
 # - 전체를 한 트랜잭션으로 적용: 중간에 오류가 나면 아무것도 바뀌지 않는다.
 set -euo pipefail
 DUMP="${1:-}"
 [ -n "$DUMP" ] && [ -f "$DUMP" ] || { echo "사용법: bash make_base_schema.sh <백업 폴더의 db-….dump 파일>"; exit 1; }
 for b in pg_restore psql grep sed; do command -v "$b" >/dev/null || { echo "$b 가 없습니다(백업 때 설치한 PostgreSQL 도구 필요)."; exit 1; }; done
-if [ -z "${TEST_DB_URL:-}" ]; then
-  printf '테스트 프로젝트 DB 연결 문자열(Session pooler, 비밀번호 포함)을 붙여넣으세요: '
-  IFS= read -rs TEST_DB_URL; echo
-fi
-TEST_DB_URL="$(printf '%s' "$TEST_DB_URL" | tr -d '\r')"
+source "$(dirname "$0")/lib_target.sh"
+verify_target      # 승인된 테스트 ref · 연결 문자열의 프로젝트 · DB 안의 표시 내용이 모두 같아야 진행
 PSQL=(psql "$TEST_DB_URL" -v ON_ERROR_STOP=1 -X -q)
-
-marked=$("${PSQL[@]}" -t -A -c "select to_regclass('public.zz_test_environment_marker') is not null" | tr -d '\r')
-if [ "$marked" != "t" ]; then
-  echo "중단: 테스트 표시(zz_test_environment_marker)가 없습니다. 운영 DB 일 수 있어 아무것도 하지 않았습니다." >&2
-  exit 2
-fi
 already=$("${PSQL[@]}" -t -A -c "select to_regclass('public.work_requests') is not null" | tr -d '\r')
 if [ "$already" = "t" ]; then
   echo "이미 기본 구조가 있습니다(work_requests 존재). 다시 만들 필요 없음 — 중단." >&2

@@ -22,7 +22,7 @@
 // =====================================================================
 import { createClient } from "npm:@supabase/supabase-js@2";
 import {
-  checkWebhook, ConfigError, getPortOnePayment, parseEnv, parseWebhookEvent, syncPayment, WEBHOOK_MAX_BODY_BYTES,
+  checkWebhook, ConfigError, getPortOnePayment, logIncident, parseEnv, parseWebhookEvent, syncPayment, WEBHOOK_MAX_BODY_BYTES,
 } from "../_shared/portone.ts";
 
 const text = (body: string, status: number) => new Response(body, { status, headers: { "Content-Type": "text/plain" } });
@@ -83,7 +83,7 @@ Deno.serve(async (req) => {
     // not_found(우리 DB 에 없는 결제)·store_mismatch 도 영구 무관 → 200
     return new Response(JSON.stringify({ result }), { status: 200, headers: { "Content-Type": "application/json" } });
   } catch (e) {
-    console.error("portone-webhook 일시 오류", ev.paymentId, e instanceof Error ? e.message : "unknown");
+    logIncident("portone-webhook 일시 오류", e, { paymentId: ev.paymentId });
     return text("temporary error", 503);
   }
 });

@@ -69,6 +69,8 @@ begin
     'channel_key', v.channel_key,
     'pg_provider', public.payment_channel_setting('pg_provider'),
     'method', v.pay_method,
+    'currency', v.currency,
+    'amount_total', v.amount,
     'paid_at', now(),
     'va_expires_at', v.va_expires_at)) || coalesce(p_extra, '{}'::jsonb);
 end $$;
@@ -82,4 +84,8 @@ begin
     ('payment_environment', to_jsonb(p_env)),
     ('payment_channel', '{"store_id":"store-test-fixture","channel_key":"channel-key-test-fixture","pg_provider":"INICIS_V2"}'::jsonb)
   on conflict (key) do update set value = excluded.value;
+  -- 테스트 결제 허용 계정: 기존 시나리오용으로 현재 가짜 계정 전부 허용(허용목록 자체는 29번에서 따로 검사)
+  if to_regclass('public.payment_test_accounts') is not null then
+    execute 'insert into public.payment_test_accounts (user_id, note) select id, ''fixture'' from auth.users on conflict do nothing';
+  end if;
 end $$;

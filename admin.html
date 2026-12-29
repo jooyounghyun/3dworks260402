@@ -944,9 +944,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     const listEl = document.getElementById('paymentsList');
     listEl.innerHTML = '<p class="empty-msg">불러오는 중...</p>';
     let query = supabaseClient.from('payments')
-      .select('id, payment_id, request_id, user_id, amount, status, service_kind, breakdown, paid_amount, refunded_amount, refund_reason, failure_reason, created_at, paid_at, is_test, environment')
+      .select('id, payment_id, request_id, user_id, amount, status, service_kind, breakdown, paid_amount, refunded_amount, refund_reason, failure_reason, created_at, paid_at, is_test, environment, review_reason, review_flagged_at')
       .order('created_at', { ascending: false }).limit(100);
-    if (PAY_FILTERS[currentPayFilter]) query = query.in('status', PAY_FILTERS[currentPayFilter]);
+    if (currentPayFilter === 'review') {
+      // 상태가 확인 필요이거나, 상태와 별개로 확인 표시(취소 금액 이상 등)가 붙은 결제
+      query = query.or('status.in.(' + PAY_FILTERS.review.join(',') + '),review_flagged_at.not.is.null');
+    } else if (PAY_FILTERS[currentPayFilter]) query = query.in('status', PAY_FILTERS[currentPayFilter]);
     const { data: payments, error } = await query;
     if (error) { listEl.innerHTML = '<p class="empty-msg">불러오기 실패: ' + escP(error.message) + '</p>'; return; }
     if (!payments || !payments.length) { listEl.innerHTML = '<p class="empty-msg">해당하는 결제가 없습니다.</p>'; return; }
@@ -983,6 +986,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         <div class="req-meta" style="margin-top:4px;">의뢰 ${escP(r.request_type || '-')} · 의뢰 상태 ${escP(STATUS_LABELS[r.status] || r.status || '-')} · 정책 ${escP(b.policy_version || '-')}</div>
         <div style="font-size:12.5px; margin-top:6px;">${escP(summary)}</div>
         ${p.failure_reason ? `<div class="req-meta" style="color:#b42318;">사유: ${escP(p.failure_reason)}</div>` : ''}
+        ${p.review_flagged_at ? `<div class="req-meta review-flag" style="color:#b42318; font-weight:600;">확인 필요: ${escP(p.review_reason || '')}</div>` : ''}
         ${p.refund_reason ? `<div class="req-meta">환불 사유: ${escP(p.refund_reason)}${p.refunded_amount != null ? ' · 환불액 ' + won(p.refunded_amount) : ''}</div>` : ''}
         <div style="margin-top:8px; font-size:12.5px;">
           ${mine.length ? mine.map(s => {
@@ -1001,6 +1005,7 @@ document.addEventListener('DOMContentLoaded', async () => {
           ${r.status === 'disputed' ? '<button type="button" class="filter-btn" data-pay-act="resolve-complete">분쟁 종료(작업 완료)</button><button type="button" class="filter-btn" data-pay-act="resolve-continue">분쟁 종료(작업 계속)</button>' : ''}
           ${['paid', 'duplicate_paid', 'amount_mismatch', 'needs_review'].includes(p.status) ? '<button type="button" class="filter-btn" data-pay-act="refund">환불 요청</button>' : ''}
           ${p.status === 'refund_pending' ? '<button type="button" class="filter-btn" data-pay-act="withdraw">환불 요청 철회</button>' : ''}
+          ${p.review_flagged_at ? '<button type="button" class="filter-btn" data-pay-act="clear-review">확인 완료</button>' : ''}
         </div>`;
       card.querySelectorAll('[data-pay-act]').forEach(btn => btn.addEventListener('click', () => onPaymentAction(btn.dataset.payAct, p)));
       listEl.appendChild(card);
@@ -1036,6 +1041,11 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (act === 'withdraw') {
       if (!confirm('환불 요청을 철회할까요?')) return;
       return adminRpc('admin_withdraw_refund', { p_payment_id: p.payment_id, p_note: null }, '환불 요청을 철회했습니다.');
+    }
+    if (act === 'clear-review') {
+      const note = prompt('확인 내용을 남겨주세요. (예: PortOne 콘솔에서 취소 금액 확인)');
+      if (!note) return;
+      return adminRpc('admin_clear_payment_review', { p_payment: p.id, p_note: note }, '확인 표시를 해제했습니다.');
     }
   }
 

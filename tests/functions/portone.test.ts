@@ -7,6 +7,8 @@ import {
   ConfigError,
   depositInfo,
   getPortOnePayment,
+  logIncident,
+  PortOneApiError,
   parseWebhookEvent,
   pgSnapshot,
   reconcilePayments,
@@ -59,7 +61,9 @@ test("PAID: PortOne 이 알려준 실제 금액·통화를 DB 확정 함수에 �
     p_portone_status: "PAID",
     p_pg: {
       env: "test", id: PID, store_id: "store-1", channel_type: "TEST", channel_key: "channel-key-test",
-      pg_provider: "INICIS_V2", method: "CARD", paid_at: "2026-12-28T01:00:00Z",
+      pg_provider: "INICIS_V2", method: "CARD",
+      currency: "KRW", amount_total: 1100000, amount_paid: null, amount_cancelled: null,
+      paid_at: "2026-12-28T01:00:00Z",
       va_expires_at: null, va_issued_at: null, va_bank: null,
     },
   });
@@ -333,4 +337,36 @@ test("웹훅 유실 재조회: 만료 처리 → 대상 결제를 하나씩 재�
   assert.deepEqual(r, { checked: 3, results: { matched: 1 }, errors: 1 });
   assert.deepEqual(calls, ["expire_virtual_accounts", "payments_to_reconcile", "confirm_payment_match"]);
   await assert.rejects(reconcilePayments({ getPayment: async () => null, rpc, expectedStoreId: "store-1", env: undefined }), ConfigError);
+});
+
+test("[검수 P1] 실패·취소 경로에도 금액·통화·누적 취소액을 p_pg 로 넘긴다", async () => {
+  const { rpc, calls } = fakeRpc("needs_review");
+  await syncPayment(PID, { getPayment: async () => paid({ status: "CANCELLED", amount: { total: 1100000, paid: 1100000, cancelled: 500000 } }), rpc, expectedStoreId: "store-1", env: "test" });
+  assert.equal(calls[0].fn, "record_pg_cancellation");
+  assert.equal(calls[0].args.p_cancelled_amount, 500000);
+  const pg = calls[0].args.p_pg as Record<string, unknown>;
+  assert.deepEqual([pg.currency, pg.amount_total, pg.amount_paid, pg.amount_cancelled], ["KRW", 1100000, 1100000, 500000]);
+  calls.length = 0;
+  await syncPayment(PID, { getPayment: async () => paid({ status: "FAILED", amount: { total: 1.5 } }), rpc, expectedStoreId: "store-1", env: "test" });
+  assert.equal(calls[0].fn, "mark_payment_failed");
+  assert.equal((calls[0].args.p_pg as Record<string, unknown>).amount_total, null, "정수가 아니면 null → DB 가 검토로");
+});
+
+test("[검수 P1] PortOne 오류 응답 본문(PG 원문)은 예외 메시지·로그에 넣지 않는다", async () => {
+  const body = '{"message":"카드번호 1234-****","pgResponse":"원문"}';
+  const fake = async () => new Response(body, { status: 400 });
+  await assert.rejects(() => getPortOnePayment(PID, "secret", fake), (e: Error) => {
+    assert.equal(e.message, "PortOne 결제 조회 실패 (HTTP 400)");
+    return true;
+  });
+  const logs: string[] = [];
+  const orig = console.error;
+  console.error = (...a: unknown[]) => { logs.push(a.map(String).join(" ")); };
+  try {
+    const id = logIncident("payment-complete 오류", new PortOneApiError("PortOne 결제 조회 실패 (HTTP 400) " + body, 400), { paymentId: PID });
+    assert.match(id, /^[0-9a-f]{8}$/);
+  } finally { console.error = orig; }
+  assert.equal(logs.length, 1);
+  assert.ok(!logs[0].includes("카드번호") && !logs[0].includes("원문"), logs[0]);
+  assert.ok(logs[0].includes('"http":400') && logs[0].includes('"kind":"portone_api"'), logs[0]);
 });

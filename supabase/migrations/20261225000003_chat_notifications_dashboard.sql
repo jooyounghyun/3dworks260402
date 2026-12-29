@@ -733,10 +733,13 @@ begin
        'refunded', (select coalesce(sum(refunded_amount), 0) from pay where not is_test),
        'fee_revenue', (select coalesce(sum(coalesce((breakdown ->> 'business_fee')::bigint, 0) + coalesce((breakdown ->> 'payee_fee_total')::bigint, 0)), 0)
                          from pay where not is_test and status in ('paid', 'refund_pending', 'partially_refunded')),
-       'needs_review', (select count(*) from pay where not is_test and status in ('needs_review', 'amount_mismatch', 'duplicate_paid')),
+       -- 확인 필요는 조회 기간과 상관없이 전체(오래된 건이 빠지지 않게). 상태 또는 확인 표시(review_flagged_at)
+       'needs_review', (select count(*) from public.payments x where not x.is_test
+                          and (x.status in ('needs_review', 'amount_mismatch', 'duplicate_paid') or x.review_flagged_at is not null)),
        'virtual_account_waiting', (select count(*) from pay where not is_test and status = 'virtual_account_issued'),
        'test_payment_count', (select count(*) from pay where is_test),
-       'test_needs_review', (select count(*) from pay where is_test and status in ('needs_review', 'amount_mismatch', 'duplicate_paid'))),
+       'test_needs_review', (select count(*) from public.payments x where x.is_test
+                               and (x.status in ('needs_review', 'amount_mismatch', 'duplicate_paid') or x.review_flagged_at is not null))),
     'settlements', jsonb_build_object(
        'scheduled', (select coalesce(sum(s.payout_amount), 0) from public.settlements s join pay on pay.id = s.payment_id where not pay.is_test and s.status = 'scheduled'),
        'ready', (select coalesce(sum(s.payout_amount), 0) from public.settlements s join pay on pay.id = s.payment_id where not pay.is_test and s.status = 'ready'),
@@ -846,5 +849,28 @@ begin
 end $$;
 revoke all on function public.admin_retry_notification(bigint) from public, anon;
 grant execute on function public.admin_retry_notification(bigint) to authenticated;
+
+
+-- 관리자: 결제 '확인 필요' 표시를 확인 후 해제(메모 남김). 상태는 바꾸지 않는다.
+create or replace function public.admin_clear_payment_review(p_payment uuid, p_note text)
+returns void
+language plpgsql security definer set search_path = '' as $$
+begin
+  if not public.current_user_is_admin() then
+    raise exception '관리자만 처리할 수 있습니다.' using errcode = '42501';
+  end if;
+  if coalesce(btrim(p_note), '') = '' then
+    raise exception '확인 메모를 입력해주세요.' using errcode = '22023';
+  end if;
+  update public.payments
+     set review_reason = left(coalesce(review_reason, '') || ' / 확인 완료: ' || btrim(p_note), 500),
+         review_flagged_at = null, updated_at = now()
+   where id = p_payment and review_flagged_at is not null;
+  if not found then
+    raise exception '확인 표시가 있는 결제를 찾을 수 없습니다.' using errcode = '22023';
+  end if;
+end $$;
+revoke all on function public.admin_clear_payment_review(uuid, text) from public, anon;
+grant execute on function public.admin_clear_payment_review(uuid, text) to authenticated;
 
 commit;

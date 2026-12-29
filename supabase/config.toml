@@ -17,3 +17,11 @@ verify_jwt = false
 [functions.payment-reconcile]
 # 관리자 로그인 필요(함수 안에서 current_user_is_admin 으로 다시 확인). 웹훅 유실 결제 재조회.
 verify_jwt = true
+
+[functions.notify-new-request]
+# 퇴역: 410 만 응답(직접 호출 차단). 새 알림은 DB 트리거 경로.
+verify_jwt = false
+
+[functions.notify-new-inquiry]
+# 퇴역: 410 만 응답(직접 호출 차단). 새 알림은 DB 트리거 경로.
+verify_jwt = false

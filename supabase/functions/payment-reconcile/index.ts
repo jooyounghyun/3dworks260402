@@ -6,7 +6,7 @@
 //           PORTONE_API_SECRET, PORTONE_STORE_ID, PORTONE_ENV (test | live)
 // =====================================================================
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { ConfigError, getPortOnePayment, reconcilePayments } from "../_shared/portone.ts";
+import { ConfigError, getPortOnePayment, logIncident, reconcilePayments } from "../_shared/portone.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -40,7 +40,7 @@ Deno.serve(async (req) => {
     return json(summary);
   } catch (e) {
     if (e instanceof ConfigError) return json({ error: "server_not_configured" }, 500);
-    console.error("payment-reconcile 오류", e instanceof Error ? e.message : "unknown");
+    logIncident("payment-reconcile 오류", e);
     return json({ error: "temporary_error" }, 503);
   }
 });

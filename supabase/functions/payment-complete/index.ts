@@ -12,7 +12,7 @@
 //   SUPABASE_URL / SUPABASE_ANON_KEY / SUPABASE_SERVICE_ROLE_KEY  (Supabase 가 자동 제공)
 // =====================================================================
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { ConfigError, depositInfo, getPortOnePayment, isValidPaymentId, PortOneApiError, syncPaymentDetailed } from "../_shared/portone.ts";
+import { ConfigError, depositInfo, getPortOnePayment, isValidPaymentId, logIncident, PortOneApiError, syncPaymentDetailed } from "../_shared/portone.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -109,10 +109,10 @@ Deno.serve(async (req) => {
     return json({ result, requestId: row.request_id, message: MESSAGES[result] ?? "", ...(deposit ? { deposit } : {}) });
   } catch (e) {
     if (e instanceof ConfigError) {
-      console.error("payment-complete 설정 오류", e.message);
+      logIncident("payment-complete 설정 오류", e);
       return json({ result: "retry", message: "결제 확인을 진행할 수 없습니다. 고객센터로 문의해주세요." }, 503);
     }
-    console.error("payment-complete 오류", paymentId, e instanceof Error ? e.message : "unknown");
+    logIncident("payment-complete 오류", e, { paymentId });
     const status = e instanceof PortOneApiError && e.httpStatus < 500 ? 502 : 503;
     return json({ result: "retry", message: "결제 확인 중 일시적인 문제가 발생했습니다. 잠시 후 다시 확인해주세요." }, status);
   }

@@ -348,6 +348,32 @@ test('[관리자] 결제·정산 탭: 관리 작업은 관리자 RPC 로만, 지
   await context.close();
 });
 
+test('[관리자·검수 P1] 확인 필요 목록에 상태와 별개의 확인 표시 포함, 확인 완료는 메모와 함께 관리자 RPC', async () => {
+  const { page, context } = await openPage('/admin.html', `
+    const session = { user: { id: 'admin-1', user_metadata: {} }, access_token: 'x' };
+    return { session,
+      table: (q) => {
+        if (q.table === 'profiles' && q.single) return { data: { is_admin: true }, error: null };
+        if (q.table === 'payments') return { data: [{ id: 'p-flag', payment_id: '${PID}', request_id: 'req-1', amount: 300000, status: 'paid', breakdown: {},
+          review_flagged_at: '2026-12-29T00:00:00Z', review_reason: 'cancellation: full cancellation but cancelled total 100000 is below paid 300000',
+          created_at: '2026-12-29T00:00:00Z', is_test: true }], error: null };
+        if (q.table === 'work_requests') return { data: [{ id: 'req-1', request_type: 'waste', status: 'matched' }], error: null };
+        if (q.table === 'settlements' || q.table === 'profiles') return { data: [], error: null };
+      },
+      rpc: () => ({ data: null, error: null }) };`);
+  await page.evaluate(() => { window.prompt = () => 'PortOne 콘솔에서 취소 금액 확인'; });
+  await page.click('[data-admin-tab="payments"]');
+  await page.click('#paymentFilterRow [data-pay-status="review"]');
+  await page.waitForSelector('.review-flag');
+  const q = (await calls(page)).filter((c) => c.table === 'payments').pop();
+  assert.ok(q.filters.some((f) => f[0] === 'or' && f[1].includes('review_flagged_at.not.is.null') && f[1].includes('needs_review')), JSON.stringify(q.filters));
+  assert.ok((await page.locator('#paymentsList').innerText()).includes('확인 필요: cancellation: full cancellation'));
+  await page.click('[data-pay-act="clear-review"]');
+  await page.waitForFunction(() => window.__calls.some((c) => c.fn === 'admin_clear_payment_review'));
+  assert.deepEqual((await calls(page)).find((c) => c.fn === 'admin_clear_payment_review').args, { p_payment: 'p-flag', p_note: 'PortOne 콘솔에서 취소 금액 확인' });
+  await context.close();
+});
+
 // ---------------- 운영 센터 (REV-003) ----------------
 const ADMIN_BASE = `
   const session = { user: { id: 'admin-1', user_metadata: {} }, access_token: 'x' };

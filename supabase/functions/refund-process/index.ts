@@ -9,7 +9,7 @@
 //           실환불 시에만 PORTONE_API_SECRET, PORTONE_STORE_ID, PORTONE_ENV, REFUNDS_LIVE=true
 // =====================================================================
 import { createClient } from "npm:@supabase/supabase-js@2";
-import { getPortOnePayment } from "../_shared/portone.ts";
+import { getPortOnePayment, logIncident } from "../_shared/portone.ts";
 import { processRefund, validateRefundAccount } from "../_shared/refund.ts";
 
 const corsHeaders = {
@@ -58,7 +58,7 @@ Deno.serve(async (req) => {
     });
     return json({ result, mode: live ? "live" : "mock" });
   } catch (e) {
-    console.error("refund-process 오류", body.refundId, e instanceof Error ? e.message : "unknown");
+    logIncident("refund-process 오류", e, { refundId: body.refundId ?? null });
     return json({ result: "retry" }, 503);
   }
 });

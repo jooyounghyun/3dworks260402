@@ -8,7 +8,8 @@
 -- =====================================================================
 \set ON_ERROR_STOP on
 do $$ begin
-  if to_regclass('public.zz_test_environment_marker') is null then
+  if to_regclass('public.zz_test_environment_marker') is null
+     or (select count(*) from public.zz_test_environment_marker where note like 'test project:%') <> 1 then
     raise exception '테스트 프로젝트 표시가 없습니다. 운영 DB 로 보이므로 중단합니다.';
   end if;
 end $$;
@@ -26,6 +27,10 @@ insert into public.profiles (id, user_type) select customer, 'user' from seed_us
 insert into public.profiles (id, user_type) select company, 'company' from seed_users on conflict (id) do nothing;
 insert into public.profiles (id, user_type) select admin, 'user' from seed_users on conflict (id) do nothing;
 update public.profiles set is_admin = true where id = (select admin from seed_users);
+-- 테스트 결제 허용 계정: 가짜 의뢰인·관리자만 (그 밖의 계정은 test 환경에서도 결제 불가)
+insert into public.payment_test_accounts (user_id, note)
+select customer, '가짜 의뢰인' from seed_users union all select admin, '가짜 관리자' from seed_users
+on conflict (user_id) do nothing;
 update public.profiles set user_type = 'company', company_name = '테스트업체' where id = (select company from seed_users);
 insert into public.work_requests (id, user_id, request_type, payload)
 select v.id, s.customer, v.t, v.p from seed_users s, (values

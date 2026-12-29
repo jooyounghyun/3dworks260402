@@ -4,7 +4,7 @@
 #   bash deploy/rev005-test-env/apply_test_env.sh --channel  결제 환경을 test 로 두고 PortOne 테스트 상점 ID·채널 키 입력
 #   bash deploy/rev005-test-env/apply_test_env.sh --seed     가짜 계정 3개로 결제 대기 의뢰 2건 만들기
 # - supabase db push 를 쓰지 않는다. 마이그레이션 이력 테이블은 건드리지 않는다.
-# - 대상 DB 에 테스트 표시 테이블(zz_test_environment_marker)이 없으면 아무것도 하지 않고 중단(운영 오적용 방지).
+# - 승인된 테스트 ref(TEST_PROJECT_REF)·연결 문자열의 프로젝트·DB 테스트 표시('test project:<ref>')가 모두 같아야 진행(lib_target.sh).
 # - DB 연결 문자열은 실행할 때 붙여넣기만 하고 파일에 저장하지 않는다.
 set -euo pipefail
 MODE="${1:-migrate}"
@@ -12,17 +12,9 @@ case "$MODE" in migrate|--channel|--seed) ;; *) echo "알 수 없는 옵션: $MO
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 [ -d "$ROOT/supabase/migrations" ] || { echo "저장소 전체를 받은 뒤 그 안에서 실행하세요(supabase/migrations 필요)."; exit 1; }
-if [ -z "${TEST_DB_URL:-}" ]; then
-  printf '테스트 프로젝트 DB 연결 문자열(Session pooler, 비밀번호 포함)을 붙여넣으세요: '
-  IFS= read -rs TEST_DB_URL; echo
-fi
-TEST_DB_URL="$(printf '%s' "$TEST_DB_URL" | tr -d '\r')"   # Windows 붙여넣기 줄끝 제거
+source "$HERE/lib_target.sh"
+verify_target      # 승인된 테스트 ref · 연결 문자열의 프로젝트 · DB 안의 표시 내용이 모두 같아야 진행
 PSQL=(psql "$TEST_DB_URL" -v ON_ERROR_STOP=1 -X -q)
-marked=$("${PSQL[@]}" -t -A -c "select to_regclass('public.zz_test_environment_marker') is not null" | tr -d '\r')
-if [ "$marked" != "t" ]; then
-  echo "중단: 테스트 프로젝트 표시(zz_test_environment_marker)가 없습니다. 운영 DB 일 수 있어 아무것도 하지 않았습니다." >&2
-  exit 2
-fi
 
 if [ "$MODE" = "--channel" ]; then
   printf 'PortOne 테스트 상점 ID(store-…): '; IFS= read -r STORE; STORE="$(printf '%s' "$STORE" | tr -d '\r ')"
