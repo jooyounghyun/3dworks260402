@@ -7,6 +7,25 @@
 
 export const PORTONE_API_BASE = "https://api.portone.io";
 
+/**
+ * PortOne API 주소. 로컬 격리 통합 테스트(tests/local-supabase)에서만 모의 PortOne 서버로 바꿀 수 있다.
+ * 바꾸는 조건(모두 만족): PORTONE_ENV=test, SUPABASE_URL 이 로컬 스택(kong:8000/127.0.0.1),
+ * PORTONE_API_BASE_OVERRIDE 가 http://host.docker.internal:<port> 또는 http://127.0.0.1:<port>.
+ * 하나라도 아니면 공식 주소. (운영·호스팅 프로젝트에서는 SUPABASE_URL 이 로컬이 아니므로 바뀌지 않음)
+ */
+export function portoneApiBase(env: (k: string) => string | undefined = denoEnv): string {
+  const o = env("PORTONE_API_BASE_OVERRIDE");
+  if (!o) return PORTONE_API_BASE;
+  const localStack = /^http:\/\/(kong:8000|127\.0\.0\.1:\d+|localhost:\d+)$/.test(env("SUPABASE_URL") ?? "");
+  const localMock = /^http:\/\/(host\.docker\.internal|127\.0\.0\.1):\d{2,5}$/.test(o);
+  return env("PORTONE_ENV") === "test" && localStack && localMock ? o : PORTONE_API_BASE;
+}
+function denoEnv(k: string): string | undefined {
+  // deno-lint-ignore no-explicit-any
+  const d = (globalThis as any).Deno;
+  try { return d?.env?.get(k); } catch { return undefined; }
+}
+
 // 필드 이름은 @portone/server-sdk 0.21 타입 정의(PaidPayment, VirtualAccountIssuedPayment,
 // PaymentMethodVirtualAccount, SelectedChannel) 기준. 공식 문서 사이트는 이 개발 환경에서 접속되지 않아 "검증 필요".
 export interface PortOnePayment {
@@ -125,7 +144,7 @@ export async function getPortOnePayment(
   fetchImpl: FetchLike = fetch,
 ): Promise<PortOnePayment | null> {
   const res = await fetchImpl(
-    `${PORTONE_API_BASE}/payments/${encodeURIComponent(paymentId)}`,
+    `${portoneApiBase()}/payments/${encodeURIComponent(paymentId)}`,
     { headers: { Authorization: `PortOne ${apiSecret}` } },
   );
   if (res.status === 404) return null;

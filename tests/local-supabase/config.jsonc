@@ -1,0 +1,48 @@
+{
+  // 3D해결사 로컬 격리 통합 테스트 전용 Supabase 설정 (tests/local-supabase/run.sh 가 작업 폴더로 복사해 사용)
+  // 운영·호스팅 프로젝트와 연결되지 않는다. 키·비밀번호는 Supabase CLI 로컬 기본값과 실행 때 만든 가짜 값만 쓴다.
+  "project_id": "threedworks-local",
+  "api": { "enabled": true, "port": 54321, "schemas": ["public", "graphql_public"], "extra_search_path": ["public", "extensions"], "max_rows": 1000 },
+  "db": {
+    "port": 54322, "shadow_port": 54320, "major_version": 17,
+    "migrations": { "enabled": true },
+    "seed": { "enabled": true, "sql_paths": ["./seed.sql"] }
+  },
+  "realtime": { "enabled": true },
+  "studio": { "enabled": false },
+  "local_smtp": { "enabled": false },
+  "storage": { "enabled": true, "file_size_limit": "50MiB" },
+  "auth": {
+    "enabled": true,
+    "site_url": "http://127.0.0.1:5173",
+    "jwt_expiry": 3600,
+    // REV-005 검수 P0: 테스트 환경은 새 회원가입을 받지 않는다(가짜 계정은 관리자 API 로만 생성)
+    "enable_signup": false,
+    "enable_anonymous_sign_ins": false,
+    "minimum_password_length": 6
+  },
+  "edge_runtime": {
+    "enabled": true, "policy": "oneshot", "deno_version": 2,
+    // 실행 때 run.sh 가 만든 가짜 값만 들어간다(실제 PortOne 키 아님). PortOne 주소는 로컬 모의 서버.
+    "secrets": {
+      "PORTONE_ENV": "env(LOCAL_PORTONE_ENV)",
+      "PORTONE_STORE_ID": "env(LOCAL_PORTONE_STORE_ID)",
+      "PORTONE_API_SECRET": "env(LOCAL_PORTONE_API_SECRET)",
+      "PORTONE_WEBHOOK_SECRET": "env(LOCAL_PORTONE_WEBHOOK_SECRET)",
+      "PORTONE_API_BASE_OVERRIDE": "env(LOCAL_PORTONE_API_BASE)",
+      "NOTIFY_DISPATCH_SECRET": "env(LOCAL_NOTIFY_DISPATCH_SECRET)",
+      "NOTIFY_MODE": "fake",
+      "REFUNDS_LIVE": "false"
+    }
+  },
+  "analytics": { "enabled": false },
+  "functions": {
+    "payment-complete": { "verify_jwt": true },
+    "refund-process": { "verify_jwt": true },
+    "payment-reconcile": { "verify_jwt": true },
+    "portone-webhook": { "verify_jwt": false },
+    "notify-dispatch": { "verify_jwt": false },
+    "notify-new-request": { "verify_jwt": false },
+    "notify-new-inquiry": { "verify_jwt": false }
+  }
+}

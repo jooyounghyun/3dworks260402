@@ -10,7 +10,7 @@
 //   body: amount, reason, currentCancellableAmount(이중 취소 방지), refundAccount{bank, number, holderName, holderPhoneNumber}
 //   (@portone/server-sdk 0.21 타입 정의 기준. 문서 사이트는 이 개발 환경에서 접속 불가해 콘솔에서 재확인 필요)
 // =====================================================================
-import { parseEnv, pgSnapshot, PORTONE_API_BASE, type FetchLike, type PortOnePayment, type RpcLike } from "./portone.ts";
+import { parseEnv, pgSnapshot, portoneApiBase, type FetchLike, type PortOnePayment, type RpcLike } from "./portone.ts";
 
 export interface RefundAccount {
   bank: string;          // PortOne Bank 코드 (예: SHINHAN)
@@ -89,7 +89,7 @@ export async function processRefund(refundId: string, account: RefundAccount | n
   const fetchImpl = deps.fetchImpl ?? fetch;
   let cancelError: string | null = null;
   try {
-    const res = await fetchImpl(`${PORTONE_API_BASE}/payments/${encodeURIComponent(paymentId)}/cancel`, {
+    const res = await fetchImpl(`${portoneApiBase()}/payments/${encodeURIComponent(paymentId)}/cancel`, {
       method: "POST",
       headers: { Authorization: `PortOne ${deps.apiSecret}`, "Content-Type": "application/json" },
       body: JSON.stringify({

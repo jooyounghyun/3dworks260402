@@ -33,3 +33,10 @@ bash tests/db/backup_script.sh
 echo
 echo "### 7) REV-005 격리 테스트 환경 패키지 (운영 DB 적용 거부·파일 단위 적용·가짜 데이터·긴급 차단)"
 bash tests/db/rev005_test_env.sh
+echo
+echo "### 8) 로컬 격리 통합 테스트 (Supabase 로컬 스택 + 모의 PortOne, Docker 필요)"
+if [ "${RUN_LOCAL_SUPABASE:-}" = "1" ]; then
+  bash tests/local-supabase/run.sh
+else
+  echo "(건너뜀: Docker 가 있으면 RUN_LOCAL_SUPABASE=1 로 실행. 단독 실행은 bash tests/local-supabase/run.sh)"
+fi

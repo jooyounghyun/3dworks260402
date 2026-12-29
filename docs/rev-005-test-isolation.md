@@ -80,11 +80,35 @@
 | 상태 제약 | 기존 5개(pending, payment_pending, matched, completed, cancelled) 유지 + `disputed` 추가 |
 
 ### 예전 알림 함수 퇴역 계획 (운영 배포 승인 후)
-1. 새 화면 배포 → 브라우저가 예전 함수를 부르지 않는지 함수 로그에서 1주 확인
-2. 운영 Edge Function `notify-new-request`, `notify-new-inquiry` 비활성화(삭제 전 코드 백업)
-3. 2주 뒤 삭제. 저장소에는 원래 없는 함수라 코드 변경 없음
+1. 운영의 예전 함수 코드를 대시보드에서 백업
+2. 새 화면 배포와 **같은 때** 저장소의 410 함수(`supabase/functions/notify-new-request`, `notify-new-inquiry`, 아무 일도 하지 않고 410)로 덮어써
+   공개 배포 전에 직접 호출을 차단(누구나 호출해 중복 알림·푸시 동의 우회가 가능했던 경로)
+3. 함수 로그에서 1~2주 호출이 없는지 확인 후 삭제
 
 ## 6. 격리 테스트 환경 (운영과 완전히 분리)
+
+> **2026-12-29 변경**: Supabase 무료 활성 프로젝트 2개가 이미 사용 중이라 새 호스팅 테스트 프로젝트 생성은 취소됨.
+> 지금은 **6-6 로컬 격리 통합 테스트**(대표 PC 의 Docker 안에서만)로 검증한다. 아래 6-0~6-5 의 호스팅 테스트 프로젝트 절차는
+> 나중에 호스팅이 필요해질 때(비용·대안·기간을 대표가 결정한 뒤)를 위한 보관용이다.
+> 실제 PortOne 웹훅·카드·계좌이체·가상계좌 E2E 는 접근통제된 공개 HTTPS 수신 주소, 시크릿, PG 테스트 모드의 실제 금전 이동 여부 확인, 대표 승인이 모두 있어야 진행한다.
+> **로컬 모의 테스트 통과는 실제 PG 결제 완료가 아니다.**
+
+### 6-A. 테스트 환경 접근통제 (REV-005 검수 P0)
+- **서버 측 테스트 계정 허용목록** `payment_test_accounts`: 브라우저 역할(anon/authenticated)은 조회·추가·삭제 불가(RLS + 권한 회수).
+  `payment_environment = test` 이면 목록에 있는 계정만 결제 설정(상점 ID·채널 키)을 받고 `create_payment_intent` 를 호출할 수 있다.
+  화면을 거치지 않은 직접 RPC·직접 `payments` 쓰기도 거부(42501). live 에서는 목록과 무관, disabled 는 모두 거부.
+- **회원가입 차단**: 로컬 스택은 `enable_signup=false`(가짜 계정은 관리자 API 로만 생성). 호스팅 테스트 프로젝트를 쓰게 되면
+  Authentication → Sign In / Providers → "Allow new users to sign up" 끄기(무료).
+- **화면 접근통제**: noindex 는 접근통제가 아니다. 테스트 사이트를 공개 호스팅에 올릴 때는 Cloudflare Access 등 로그인 게이트를 함께 설정
+  (무료 한도 안이라도 계정 설정 변경이므로 대표 승인 후). 지금은 로컬에서만 실행하므로 공개 주소 없음.
+
+### 6-B. 대상 오인 방지 (모든 도구 공통, `deploy/rev005-test-env/lib_target.sh`)
+- `TEST_PROJECT_REF`(승인된 테스트 ref 또는 `local`) 필수, 운영 ref 거부
+- DB 연결 문자열의 프로젝트(pooler 사용자 `postgres.<ref>` / 호스트 `db.<ref>.supabase.co` / 로컬)와 승인 ref 일치
+- DB 테스트 표시 `zz_test_environment_marker` 가 정확히 1행, 내용 `test project:<ref>`. 도구가 RLS 켜고 브라우저 역할 권한 회수 후 확인
+- `deploy_test_functions.sh` 도 배포 전에 DB 표시를 확인. `make_test_site.sh` 는 주소가 정확히 `https://<ref>.supabase.co`,
+  JWT 키의 `ref`·`role=anon` 확인(sb_publishable 키는 그 프로젝트에 온라인 확인), 출력 폴더는 `3dworks-test-site*` 이름만,
+  기존 폴더는 도구가 만든 표시(`.3dworks-test-site`)가 있을 때만 교체
 
 **운영 DB 에는 접속하지 않고, 운영 데이터·회원정보는 복사하지 않는다.** 테스트 프로젝트는 운영과 같은 "빈 구조" + 가짜 계정만.
 모든 도구는 대상 DB 에 테스트 표시 테이블(`zz_test_environment_marker`)이 없으면 아무것도 하지 않고 멈춘다(운영 오적용 방지). 운영에는 이 표시를 만들지 않는다.
@@ -125,13 +149,16 @@ DB 연결 문자열·비밀키는 실행할 때 붙여넣기만 하고 파일·�
   (테스트 프로젝트는 핫픽스 전 구조에서 시작하므로 핫픽스 파일부터 적용. **운영에는 20261216000001 을 다시 적용하지 않음**)
 - 끝나면 `03_postcheck_readonly.sql` 자동 실행. 결제 환경은 `--channel` 전까지 disabled
 
-### 6-3. 실제 PG 테스트 시나리오 (아직 미실행)
+### 6-3. 실제 PG 테스트 시나리오 (아직 미실행 · 카드 → 계좌이체 → 가상계좌 순)
+**먼저 PG(이니시스)·PortOne 에 테스트 모드에서 실제 돈이 움직이는지 확인한다. 실제 승인·출금·입금이 생기는 시나리오는 대표 별도 승인 후에만.**
 1. 카드 테스트 결제(1,000원 의뢰) → 확정, 관리자 화면에 테스트 배지·지표 제외
-2. 가상계좌 발급 → 본인에게만 계좌 안내 → 테스트 입금 → 웹훅 확정
-3. 기한 지난 뒤 입금(가능하면) → `needs_review`
-4. 웹훅 끄고 결제 → 관리자 `payment-reconcile` 로 재조회 확정
-5. 결제창 닫기·실패 → `failed`
-6. PortOne 콘솔에서 같은 웹훅 재전송 → 중복 반영 없음
+2. 계좌이체(실시간 계좌이체) 테스트 결제 → 확정. 테스트 모드라도 실제 계좌 출금이 생기는지 사전 확인 필수
+3. 가상계좌 발급 → 본인에게만 계좌 안내 → 테스트 입금 → 웹훅 확정 (`paidAt` 이 실제 입금 시각인지 확인)
+4. 기한 지난 뒤 입금(가능하면) → `needs_review`
+5. 웹훅 끄고 결제 → 관리자 `payment-reconcile` 로 재조회 확정
+6. 결제창 닫기·실패 → `failed`
+7. PortOne 콘솔에서 같은 웹훅 재전송 → 중복 반영 없음
+8. 부분취소 2회 → 누적 취소액이 `amount.cancelled` 에 쌓이는지(계약형 검증: 누락·음수·초과·전체취소 미달은 확인 필요로 남김)
 
 ### 6-4. 되돌리기·정리
 - 결제만 즉시 막기: `04_kill_switch.sql` (데이터 삭제 없음)
@@ -140,10 +167,32 @@ DB 연결 문자열·비밀키는 실행할 때 붙여넣기만 하고 파일·�
 - 운영: 이번 변경을 적용하지 않았으므로 되돌릴 것 없음
 
 ### 6-5. 검증 필요 (테스트 프로젝트에서 처음 확인)
+- 이니시스 테스트 모드에서 카드·계좌이체·가상계좌의 실제 금전 이동 여부
+- 가상계좌 `paidAt` 이 입금 시각인지, 부분취소 시 `amount.cancelled` 가 누적값인지
 - 백업 파일에서 꺼낸 구조가 새 Supabase 프로젝트에 오류 없이 들어가는지(로컬 흉내 환경에서는 통과, 실 Supabase 는 미확인. 실패하면 한 트랜잭션이라 아무것도 남지 않음)
 - PortOne V2 API Secret 을 여러 개 발급·폐기할 수 있는지
 - `supabase functions deploy` 가 대표 PC 에서 Docker 없이 되는지
 - 테스트 채널 결제창이 `*.pages.dev` 에서 열리는지
+
+### 6-6. 로컬 격리 통합 테스트 (새 호스팅 프로젝트 없이)
+`tests/local-supabase/` — Supabase CLI 로컬 스택(DB·Auth·Storage·Realtime·Edge Functions)을 Docker 안에 띄우고,
+빈 앱 테이블 + 저장소 마이그레이션 7개 + Edge Function 전부를 올려 **모의 PortOne 서버**(`mock-portone.mjs`)와 통합 시험한다.
+운영 백업·회원정보·운영 키를 쓰지 않고, 키는 CLI 로컬 기본값과 실행마다 새로 만드는 가짜 PortOne 값뿐. 외부 공개 주소 없음.
+
+확인 항목(10개): 회원가입 차단 · 허용목록 밖 계정의 결제 설정 비공개/직접 RPC·테이블 쓰기 거부(PostgREST 경유) · 테스트 표시 테이블 비공개 ·
+`payment-complete` 로그인 필수 → 카드 결제 확정(모의 조회) · 남의 결제 ID 거부 · 금액 불일치 미확정 · 웹훅 서명 오류 거부 →
+계좌이체 웹훅 확정 · PortOne 오류 본문이 응답·함수 로그에 남지 않음(사건 ID·HTTP 상태만) · 예전 알림 함수 410 · 채팅 사진 비공개 버킷 · messages Realtime 구독
+
+대표 PC (Windows, UCRT64) — 최소 명령:
+1. Docker Desktop 설치·실행 (WSL2 사용. 직원 250명 미만·연매출 1천만 달러 미만 사업자는 무료 이용 조건에 해당 — 가입·결제 없이 설치만)
+2. 저장소 폴더에서 한 줄:
+   ```bash
+   bash tests/local-supabase/run.sh
+   ```
+   처음에는 이미지(약 2~3GB) 내려받기로 몇 분 걸림. `KEEP=1` 을 앞에 붙이면 끝난 뒤에도 스택이 켜져 있어 `http://127.0.0.1:54321` 로 직접 확인 가능,
+   정리는 `npx supabase@3.8.0 stop --no-backup`(`tests/local-supabase/.work` 에서).
+- 클라우드 작업 환경처럼 HTTPS 검사 프록시가 있는 곳은 Edge 컨테이너가 npm 을 직접 못 받으므로 `LOCAL_DENO_BIN=<deno 경로>` 로 미리 받아 넣는다(일반 PC 는 불필요).
+- PortOne 주소 바꾸기(`PORTONE_API_BASE_OVERRIDE`)는 `PORTONE_ENV=test` + 로컬 스택 주소 + 로컬 모의 서버 주소일 때만 적용(운영·호스팅에서는 무시).
 
 ## 7. 운영 반영 때의 원칙 (별도 승인 전 실행 금지)
 - 운영 이력에는 핫픽스가 `20261226052645` 로 있으므로 `20261216000001` 은 **다시 적용하지 않는다**

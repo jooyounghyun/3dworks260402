@@ -11,6 +11,7 @@ import {
   PortOneApiError,
   parseWebhookEvent,
   pgSnapshot,
+  portoneApiBase,
   reconcilePayments,
   isValidPaymentId,
   methodCode,
@@ -369,4 +370,14 @@ test("[검수 P1] PortOne 오류 응답 본문(PG 원문)은 예외 메시지·�
   assert.equal(logs.length, 1);
   assert.ok(!logs[0].includes("카드번호") && !logs[0].includes("원문"), logs[0]);
   assert.ok(logs[0].includes('"http":400') && logs[0].includes('"kind":"portone_api"'), logs[0]);
+});
+
+test("[로컬 통합] PortOne 주소 바꾸기는 test 환경 + 로컬 스택 + 로컬 모의 서버일 때만", () => {
+  const env = (m: Record<string, string>) => (k: string) => m[k];
+  const ok = { PORTONE_ENV: "test", SUPABASE_URL: "http://kong:8000", PORTONE_API_BASE_OVERRIDE: "http://host.docker.internal:54999" };
+  assert.equal(portoneApiBase(env(ok)), "http://host.docker.internal:54999");
+  assert.equal(portoneApiBase(env({ ...ok, PORTONE_ENV: "live" })), "https://api.portone.io", "live 는 항상 공식 주소");
+  assert.equal(portoneApiBase(env({ ...ok, SUPABASE_URL: "https://abcdefghijklmnopqrst.supabase.co" })), "https://api.portone.io", "호스팅 프로젝트는 공식 주소");
+  assert.equal(portoneApiBase(env({ ...ok, PORTONE_API_BASE_OVERRIDE: "https://evil.example.com" })), "https://api.portone.io", "외부 주소로 못 바꿈");
+  assert.equal(portoneApiBase(env({ PORTONE_ENV: "test", SUPABASE_URL: "http://kong:8000" })), "https://api.portone.io");
 });
